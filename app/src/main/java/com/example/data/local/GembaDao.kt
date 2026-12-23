@@ -170,4 +170,68 @@ interface GembaDao {
 
     @Query("DELETE FROM offline_queue WHERE status IN ('CONFLICT', 'FAILED', 'SYNCED')")
     suspend fun clearResolvedQueueNotices()
+
+    // --- Offline cache replacement helpers (never clears offline_queue) ---
+    @Query("DELETE FROM staff_profiles")
+    suspend fun clearStaffProfiles()
+
+    @Query("DELETE FROM user_roles")
+    suspend fun clearUserRoles()
+
+    @Query("DELETE FROM auth_credentials")
+    suspend fun clearAuthCredentials()
+
+    @Query("DELETE FROM one_time_codes")
+    suspend fun clearOneTimeCodes()
+
+    @Query("DELETE FROM tasks")
+    suspend fun clearTasks()
+
+    @Query("DELETE FROM task_people")
+    suspend fun clearTaskPeople()
+
+    @Query("DELETE FROM task_comments WHERE pendingSync = 0")
+    suspend fun clearSyncedComments()
+
+    @Query("DELETE FROM task_attachments")
+    suspend fun clearTaskAttachments()
+
+    @Query("DELETE FROM task_history")
+    suspend fun clearTaskHistory()
+
+    @Query("DELETE FROM alerts")
+    suspend fun clearAlerts()
+
+    @Query("SELECT * FROM task_comments WHERE pendingSync = 1")
+    suspend fun getPendingComments(): List<TaskCommentEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllStaff(items: List<StaffProfileEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllRoles(items: List<UserRoleEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllTasks(items: List<TaskEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllTaskPeople(items: List<TaskPersonEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllComments(items: List<TaskCommentEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllAttachments(items: List<TaskAttachmentEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllHistory(items: List<TaskHistoryEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAllAlerts(items: List<AlertEntity>)
+
+    @Query("DELETE FROM task_comments WHERE id = :id")
+    suspend fun deleteCommentById(id: String)
+
+    @Query("DELETE FROM tasks WHERE id = :id")
+    suspend fun deleteTaskById(id: String)
 }

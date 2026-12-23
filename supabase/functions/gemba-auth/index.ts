@@ -8,7 +8,7 @@
 // Required Edge Function secrets (see supabase/.env.example):
 //   SUPABASE_URL
 //   SUPABASE_SERVICE_ROLE_KEY
-//   SUPABASE_JWT_SECRET
+//   GEMBA_JWT_SECRET
 //   ALLOWED_ORIGINS   (comma-separated exact origins; no wildcard "*")
 // =============================================================================
 

@@ -23,6 +23,9 @@ import com.example.data.model.StaffStatus
 import com.example.data.model.StaffWithRole
 import com.example.data.model.TaskStatus
 import com.example.data.model.TaskSummary
+import com.example.data.remote.SupabaseCacheMapper
+import com.example.data.remote.SupabaseResult
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -111,6 +114,9 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSyncingQueue = MutableStateFlow(false)
     val isSyncingQueue: StateFlow<Boolean> = _isSyncingQueue.asStateFlow()
 
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
     val session: StateFlow<SessionState> = prefs.sessionFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SessionState())
 
@@ -166,7 +172,34 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            repo.ensureSeeded()
+            val saved = prefs.sessionFlow.first()
+            if (!saved.authToken.isNullOrBlank() && !saved.signedInStaffNumber.isNullOrBlank()) {
+                repo.setSessionContext(saved.authToken, saved.staffId)
+                if (deviceOnline.value && !saved.simulateOffline && repo.isBackendConfigured()) {
+                    when (val refreshed = repo.refreshSession(saved.authToken)) {
+                        is SupabaseResult.Success -> {
+                            val s = refreshed.data
+                            prefs.saveSession(
+                                staffNumber = SupabaseCacheMapper.normalizeKey(s.staffNumber),
+                                staffId = s.staffId,
+                                authToken = s.token,
+                                expiresAtMillis = s.expiresAtMillis,
+                                preserveViewAs = true,
+                            )
+                            repo.syncFromSupabase(s.token)
+                        }
+                        is SupabaseResult.Failure -> {
+                            if (refreshed.isUnauthorized) {
+                                repo.setSessionContext(null, null)
+                                repo.clearCache()
+                                prefs.clearSession()
+                                _authError.value = refreshed.message
+                                _route.value = GembaRoute.SignIn
+                            }
+                        }
+                    }
+                }
+            }
             _isSeeded.value = true
             refreshSavedExports()
         }
@@ -226,14 +259,28 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
                 }
         }
 
-        // Automatically sync queued offline actions when connectivity returns
+        // Automatically sync queued offline actions and pull fresh data when connectivity returns
         viewModelScope.launch {
             var wasOnline = true
             isOnline.collect { online ->
                 if (online && !wasOnline && currentUser.value != null) {
                     syncOfflineQueue()
+                    refreshData()
                 }
                 wasOnline = online
+            }
+        }
+    }
+
+    fun refreshData() {
+        val token = session.value.authToken ?: return
+        if (!isOnline.value || _isRefreshing.value) return
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            val res = repo.syncFromSupabase(token)
+            _isRefreshing.value = false
+            if (res is BackendResult.Error) {
+                emitMessage(res.message, isError = true)
             }
         }
     }
@@ -317,7 +364,13 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = false
             when (res) {
                 is BackendResult.Success -> {
-                    prefs.saveSession(res.data.staffNumber)
+                    val s = res.data
+                    prefs.saveSession(
+                        staffNumber = SupabaseCacheMapper.normalizeKey(s.staffNumber),
+                        staffId = s.staffId,
+                        authToken = s.token,
+                        expiresAtMillis = s.expiresAtMillis,
+                    )
                     prefs.saveLastRoute(null)
                     _filters.value = BoardFilterState()
                     _route.value = GembaRoute.TaskBoard
@@ -335,11 +388,17 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = false
             when (res) {
                 is BackendResult.Success -> {
-                    prefs.saveSession(res.data.staffNumber)
+                    val s = res.data
+                    prefs.saveSession(
+                        staffNumber = SupabaseCacheMapper.normalizeKey(s.staffNumber),
+                        staffId = s.staffId,
+                        authToken = s.token,
+                        expiresAtMillis = s.expiresAtMillis,
+                    )
                     prefs.saveLastRoute(null)
                     _filters.value = BoardFilterState()
                     _route.value = GembaRoute.TaskBoard
-                    emitMessage("Account activated. Welcome, ${res.data.name}!")
+                    emitMessage("Account activated. Welcome, ${s.fullName}!")
                 }
                 is BackendResult.Error -> _authError.value = res.message
             }
@@ -377,6 +436,8 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signOut() {
         viewModelScope.launch {
+            repo.setSessionContext(null, null)
+            repo.clearCache()
             prefs.clearSession()
             _filters.value = BoardFilterState()
             _exportState.value = ExportUiState()
@@ -507,9 +568,8 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun issueCode(targetStaffNumber: String, purpose: CodePurpose) {
-        val actor = currentUser.value?.staffNumber ?: return
         viewModelScope.launch {
-            when (val res = repo.issueOneTimeCode(actor, targetStaffNumber, purpose, isOnline.value)) {
+            when (val res = repo.issueOneTimeCode(targetStaffNumber, purpose, isOnline.value)) {
                 is BackendResult.Success -> _issuedCode.value = res.data
                 is BackendResult.Error -> emitMessage(res.message, isError = true)
             }
@@ -521,9 +581,8 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setStaffRole(targetStaffNumber: String, roleKind: EffectiveRole, enabled: Boolean, onDone: (Boolean) -> Unit = {}) {
-        val actor = currentUser.value?.staffNumber ?: return
         viewModelScope.launch {
-            when (val res = repo.setStaffRoleFlag(actor, targetStaffNumber, roleKind, enabled)) {
+            when (val res = repo.setStaffRoleFlag(targetStaffNumber, roleKind, enabled)) {
                 is BackendResult.Success -> {
                     res.notice?.let { emitMessage(it) }
                     onDone(true)

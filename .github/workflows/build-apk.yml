@@ -52,9 +52,22 @@ jobs:
           fi
 
       - name: Prepare .env for Secrets Gradle Plugin
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL != '' && secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY != '' && secrets.SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
+          fi
+          if [ -n "$SUPABASE_URL" ]; then
+            grep -v '^SUPABASE_URL=' .env > .env.tmp || true
+            printf 'SUPABASE_URL=%s\n' "$SUPABASE_URL" >> .env.tmp
+            mv .env.tmp .env
+          fi
+          if [ -n "$SUPABASE_ANON_KEY" ]; then
+            grep -v '^SUPABASE_ANON_KEY=' .env > .env.tmp || true
+            printf 'SUPABASE_ANON_KEY=%s\n' "$SUPABASE_ANON_KEY" >> .env.tmp
+            mv .env.tmp .env
           fi
 
       - name: Accept Android SDK licenses

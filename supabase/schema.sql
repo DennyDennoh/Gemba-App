@@ -622,24 +622,23 @@ create policy "task_files_insert_window" on storage.objects
   );
 
 -- -----------------------------------------------------------------------------
--- 8. Owner Account Seed (NO PIN set) + Prototype 24h One-Time Activation Code
---    NOTE: Remove or rotate the default '123456' seed before production launch.
+-- 8. Owner Account Seed (NO PIN set)
+--    NOTE: Do NOT hardcode an activation code here. Run
+--    supabase/owner_bootstrap.sql to generate a random 30-minute one-time code.
 -- -----------------------------------------------------------------------------
 do $$
 declare
   v_owner_id uuid;
-  v_has_pin boolean;
 begin
-  select id, (pin_hash is not null)
-    into v_owner_id, v_has_pin
+  select id
+    into v_owner_id
     from public.staff
-   where staff_number = 'Kgn71590';
+   where lower(staff_number) = lower('Kgn71590');
 
   if v_owner_id is null then
     insert into public.staff (staff_number, full_name, pin_hash)
     values ('Kgn71590', 'Dennis Githinji', null)
     returning id into v_owner_id;
-    v_has_pin := false;
   end if;
 
   if not exists (
@@ -653,23 +652,5 @@ begin
   insert into public.user_roles (staff_id, role)
   values (v_owner_id, 'owner'), (v_owner_id, 'assistant_manager')
   on conflict (staff_id, role) do nothing;
-
-  -- PROTOTYPE FIRST-RUN ONLY: one-time activation code '123456' valid for 24 hours
-  if not v_has_pin and not exists (
-    select 1 from public.auth_codes
-     where staff_id = v_owner_id
-       and purpose = 'activation'
-       and used_at is null
-       and expires_at > now()
-  ) then
-    insert into public.auth_codes (staff_id, purpose, code_hash, issued_by, expires_at)
-    values (
-      v_owner_id,
-      'activation',
-      crypt('123456', gen_salt('bf', 10)),
-      v_owner_id,
-      now() + interval '24 hours'
-    );
-  end if;
 end;
 $$;

@@ -1,15 +1,22 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { PinPad } from "./components/PinPad";
 import {
+  AlertsTabView,
+  BoardTabView,
+  RolesTabView,
+  StaffTabView,
+} from "./components/WorkspaceTabs";
+import {
   type AuthSession,
-  issueAuthCode,
-  type IssuedCodeResult,
   setPinWithCode,
   signInWithPin,
 } from "./lib/authApi";
 import { formatEatDateTime } from "./lib/dateEat";
+import { fetchWorkspaceData, type GembaWorkspaceData } from "./lib/gembaApi";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
+
+type WorkspaceTab = "board" | "alerts" | "staff" | "roles";
 
 function BrandHeader({ subtitle }: { subtitle: string }) {
   return (
@@ -121,9 +128,8 @@ function SignInScreen({ onSignedIn }: { onSignedIn: (session: AuthSession) => vo
 
 function ActivatePinScreen({ onSignedIn }: { onSignedIn: (session: AuthSession) => void }) {
   const navigate = useNavigate();
-  const isPrototypeMode = Boolean(import.meta.env.DEV);
-  const [staffNumber, setStaffNumber] = useState(isPrototypeMode ? "Kgn71590" : "");
-  const [code, setCode] = useState(isPrototypeMode ? "123456" : "");
+  const [staffNumber, setStaffNumber] = useState("");
+  const [code, setCode] = useState("");
   const [newPin, setNewPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -168,13 +174,6 @@ function ActivatePinScreen({ onSignedIn }: { onSignedIn: (session: AuthSession) 
       <BrandHeader subtitle="Activate Account or Reset PIN" />
       <form className="card" onSubmit={handleSubmit} noValidate>
         <h2 className="card-heading">Set your 4-digit PIN</h2>
-
-        {isPrototypeMode && (
-          <div className="banner" role="status">
-            Prototype Owner seed: Staff # <strong>Kgn71590</strong> • One-time code{" "}
-            <strong>123456</strong> (valid 24 hours).
-          </div>
-        )}
 
         {errorMsg && (
           <div className="banner" role="alert">
@@ -262,33 +261,29 @@ function HomeScreen({
   session: AuthSession;
   onSignOut: () => void;
 }) {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("board");
   const [nowText, setNowText] = useState(() => formatEatDateTime(new Date()));
-  const [targetStaff, setTargetStaff] = useState("");
-  const [purpose, setPurpose] = useState<"activation" | "reset">("activation");
-  const [issuing, setIssuing] = useState(false);
-  const [issuedResult, setIssuedResult] = useState<IssuedCodeResult | null>(null);
+  const [data, setData] = useState<GembaWorkspaceData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
 
-  const canIssueCodes =
-    session.roles.includes("supervisor") ||
-    session.roles.includes("assistant_manager") ||
-    session.roles.includes("owner");
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNowText(formatEatDateTime(new Date())), 30_000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  async function handleIssueCode(e: FormEvent) {
-    e.preventDefault();
-    if (!targetStaff.trim()) {
-      setIssuedResult({ ok: false, message: "Enter the staff member's staff number." });
+  const loadData = useCallback(async () => {
+    const res = await fetchWorkspaceData(session.token);
+    setLoading(false);
+    if (!res.ok || !res.data) {
+      setNotice({ text: res.message ?? "Could not load workspace data.", isError: true });
       return;
     }
-    setIssuing(true);
-    const res = await issueAuthCode(session.token, targetStaff, purpose);
-    setIssuing(false);
-    setIssuedResult(res);
-  }
+    setData(res.data);
+  }, [session.token]);
+
+  useEffect(() => {
+    void loadData();
+    const id = window.setInterval(() => setNowText(formatEatDateTime(new Date())), 30_000);
+    return () => window.clearInterval(id);
+  }, [loadData]);
+
+  const unreadAlerts = data ? data.alerts.filter((a) => !a.read_at).length : 0;
 
   return (
     <main className="home-shell">
@@ -310,91 +305,122 @@ function HomeScreen({
           />
           <h1 className="top-title">Gemba</h1>
         </div>
-        <button type="button" className="btn-secondary top-signout" onClick={onSignOut}>
-          Sign out
-        </button>
+        <div className="action-inline-sm">
+          <button type="button" className="btn-secondary top-signout" onClick={() => void loadData()}>
+            Refresh
+          </button>
+          <button type="button" className="btn-secondary top-signout" onClick={onSignOut}>
+            Sign out
+          </button>
+        </div>
       </header>
 
       <section className="card">
-        <h2 className="card-heading">{session.staff.full_name}</h2>
-        <div className="meta-row">
-          <span>
-            Staff No: <strong className="meta-strong">{session.staff.staff_number}</strong>
-          </span>
-          <span>
-            Access Window Start:{" "}
-            <strong className="meta-strong">{formatEatDateTime(session.staff.access_start_at)}</strong>
-          </span>
-          <span>
-            Nairobi Time: <strong className="meta-strong">{nowText}</strong>
-          </span>
-        </div>
-        <div className="role-list" aria-label="Assigned roles">
-          {(session.roles.length > 0 ? session.roles : ["staff"]).map((role) => (
-            <span key={role} className="role-chip">
-              {role.replace("_", " ")}
-            </span>
-          ))}
+        <div className="section-head">
+          <div>
+            <h2 className="card-heading">{session.staff.full_name}</h2>
+            <div className="meta-row">
+              <span>
+                Staff No: <strong className="meta-strong">{session.staff.staff_number}</strong> •{" "}
+                Nairobi Time: <strong className="meta-strong">{nowText}</strong>
+              </span>
+            </div>
+          </div>
+          <div className="role-list" aria-label="Assigned roles">
+            {(session.roles.length > 0 ? session.roles : ["staff"]).map((role) => (
+              <span key={role} className="role-chip">
+                {role.replace("_", " ")}
+              </span>
+            ))}
+          </div>
         </div>
       </section>
 
-      {canIssueCodes && (
-        <section className="card">
-          <h2 className="card-heading">Issue Activation or Reset Code</h2>
-          <form onSubmit={handleIssueCode} className="form-stack" noValidate>
-            <label className="field">
-              <span className="field-label">Target Staff Number</span>
-              <input
-                type="text"
-                className="text-input"
-                value={targetStaff}
-                onChange={(e) => setTargetStaff(e.target.value)}
-                placeholder="e.g. Kgn10422"
-                autoCapitalize="characters"
-                disabled={issuing}
-              />
-            </label>
+      <nav className="tab-bar" aria-label="Workspace navigation">
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "board" ? "tab-btn--active" : ""}`}
+          onClick={() => setActiveTab("board")}
+        >
+          Board
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "alerts" ? "tab-btn--active" : ""}`}
+          onClick={() => setActiveTab("alerts")}
+        >
+          Alerts{unreadAlerts > 0 ? ` (${unreadAlerts})` : ""}
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "staff" ? "tab-btn--active" : ""}`}
+          onClick={() => setActiveTab("staff")}
+        >
+          Staff
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "roles" ? "tab-btn--active" : ""}`}
+          onClick={() => setActiveTab("roles")}
+        >
+          Roles
+        </button>
+      </nav>
 
-            <label className="field">
-              <span className="field-label">Code Type</span>
-              <select
-                className="select-input"
-                value={purpose}
-                onChange={(e) =>
-                  setPurpose(e.target.value === "reset" ? "reset" : "activation")
-                }
-                disabled={issuing}
-              >
-                <option value="activation">Activation (new staff)</option>
-                <option value="reset">PIN Reset (forgotten / locked)</option>
-              </select>
-            </label>
-
-            <button type="submit" className="btn-primary" disabled={issuing}>
-              {issuing ? "Generating code..." : "Generate 30-Minute Code"}
-            </button>
-          </form>
-
-          {issuedResult && !issuedResult.ok && (
-            <div className="banner" role="alert">
-              {issuedResult.message}
-            </div>
-          )}
-
-          {issuedResult && issuedResult.ok && issuedResult.code && (
-            <div className="code-display" role="status">
-              <span className="field-label">
-                Single-use {issuedResult.purpose} code for {issuedResult.fullName} (
-                {issuedResult.staffNumber})
-              </span>
-              <strong className="code-value">{issuedResult.code}</strong>
-              <span className="brand-subtitle">
-                Expires {formatEatDateTime(issuedResult.expiresAt ?? "")}
-              </span>
-            </div>
-          )}
-        </section>
+      {notice && (
+        <div className={`banner ${notice.isError ? "" : "banner-ok"}`} role="status">
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            className="banner-dismiss"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss message"
+          >
+            Dismiss
+          </button>
+        </div>
       )}
+
+      {loading && !data ? (
+        <section className="card">
+          <p className="empty-text">Loading workspace from Supabase...</p>
+        </section>
+      ) : data ? (
+        <>
+          {activeTab === "board" && (
+            <BoardTabView
+              session={session}
+              data={data}
+              onRefresh={loadData}
+              onNotice={(text, isError = false) => setNotice({ text, isError })}
+            />
+          )}
+          {activeTab === "alerts" && (
+            <AlertsTabView
+              session={session}
+              data={data}
+              onRefresh={loadData}
+              onNotice={(text, isError = false) => setNotice({ text, isError })}
+            />
+          )}
+          {activeTab === "staff" && (
+            <StaffTabView
+              session={session}
+              data={data}
+              onRefresh={loadData}
+              onNotice={(text, isError = false) => setNotice({ text, isError })}
+            />
+          )}
+          {activeTab === "roles" && (
+            <RolesTabView
+              session={session}
+              data={data}
+              onRefresh={loadData}
+              onNotice={(text, isError = false) => setNotice({ text, isError })}
+            />
+          )}
+        </>
+      ) : null}
     </main>
   );
 }

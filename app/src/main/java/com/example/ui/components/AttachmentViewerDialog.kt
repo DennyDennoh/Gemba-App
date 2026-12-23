@@ -74,6 +74,31 @@ fun AttachmentViewerDialog(
     val isPdf = attachment.mimeType == "application/pdf"
     val isVideo = attachment.mimeType.startsWith("video/")
 
+    var resolvedPath by remember(attachment.id, attachment.localPath) {
+        mutableStateOf(
+            if (attachment.localPath.startsWith(com.example.data.remote.SupabaseCacheMapper.REMOTE_PATH_PREFIX)) {
+                null
+            } else {
+                attachment.localPath
+            }
+        )
+    }
+    var downloadError by remember(attachment.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(attachment.id, attachment.localPath) {
+        if (resolvedPath == null) {
+            val app = context.applicationContext as? com.example.GembaApp
+            if (app == null) {
+                downloadError = "Could not load file."
+            } else {
+                when (val res = app.repository.ensureAttachmentLocal(attachment)) {
+                    is com.example.data.model.BackendResult.Success -> resolvedPath = res.data.absolutePath
+                    is com.example.data.model.BackendResult.Error -> downloadError = res.message
+                }
+            }
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -115,9 +140,11 @@ fun AttachmentViewerDialog(
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(
+                        enabled = resolvedPath != null,
                         onClick = {
+                            val local = resolvedPath ?: return@IconButton
                             runCatching {
-                                val file = File(attachment.localPath)
+                                val file = File(local)
                                 val uri = FileProvider.getUriForFile(
                                     context,
                                     "${context.packageName}.fileprovider",
@@ -135,21 +162,42 @@ fun AttachmentViewerDialog(
                         Icon(
                             Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = "Open in another app",
-                            tint = Color.White,
+                            tint = if (resolvedPath != null) Color.White else Color.White.copy(alpha = 0.45f),
                         )
                     }
                 }
             }
 
             when {
+                downloadError != null -> Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = downloadError.orEmpty(),
+                        color = if (isPdf) MaterialTheme.colorScheme.error else Color.White,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+                resolvedPath == null -> Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(color = if (isPdf) MaterialTheme.colorScheme.primary else Color.White)
+                }
                 isPdf -> PdfPreviewBody(
-                    localPath = attachment.localPath,
+                    localPath = resolvedPath!!,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                 )
                 isVideo -> VideoPreviewBody(
-                    localPath = attachment.localPath,
+                    localPath = resolvedPath!!,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
@@ -162,7 +210,7 @@ fun AttachmentViewerDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     AsyncImage(
-                        model = File(attachment.localPath),
+                        model = File(resolvedPath!!),
                         contentDescription = attachment.fileName,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),

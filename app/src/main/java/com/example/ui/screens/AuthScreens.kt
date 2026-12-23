@@ -341,8 +341,10 @@ fun SignInScreen(
                     }
                 }
 
-                // Prototype owner hint for quick first-launch verification (debug builds only)
-                if (BuildConfig.DEBUG) {
+                val supabaseReady = (BuildConfig.SUPABASE_URL.startsWith("https://") || BuildConfig.SUPABASE_URL.startsWith("http://")) &&
+                    BuildConfig.SUPABASE_ANON_KEY.isNotBlank() &&
+                    !BuildConfig.SUPABASE_ANON_KEY.equals("YOUR_SUPABASE_ANON_KEY", ignoreCase = true)
+                if (!supabaseReady) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         color = SafetyAmberSoft,
@@ -350,51 +352,21 @@ fun SignInScreen(
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SafetyAmber.copy(alpha = 0.45f)),
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (ownerIsActivated) "Prototype Owner account" else "First-run Owner setup (prototype)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SafetyAmberOnSoft,
-                                )
-                                Text(
-                                    if (ownerIsActivated) {
-                                        "Staff # ${GembaRepository.OWNER_STAFF_NUMBER}  •  Use your PIN"
-                                    } else {
-                                        "Staff # ${GembaRepository.OWNER_STAFF_NUMBER}  •  Code ${GembaRepository.OWNER_PROTOTYPE_ACTIVATION_CODE} (24h)"
-                                    },
-                                    fontFamily = MonoFontFamily,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                    color = SafetyAmberOnSoft,
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    if (ownerIsActivated) {
-                                        staffNumber = GembaRepository.OWNER_STAFF_NUMBER
-                                        pin = ""
-                                        focusManager.clearFocus()
-                                        keyboardController?.hide()
-                                        isPinActive = true
-                                        onClearError()
-                                    } else {
-                                        onOpenActivate(GembaRepository.OWNER_STAFF_NUMBER)
-                                    }
-                                },
-                                modifier = Modifier.testTag("fill_owner_button"),
-                            ) {
-                                Text(
-                                    if (ownerIsActivated) "Fill" else "Activate",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = KenGenSteelDeep,
-                                )
-                            }
+                            Text(
+                                "Supabase not configured",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = SafetyAmberOnSoft,
+                            )
+                            Text(
+                                "Set SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (and GitHub Actions Secrets for APK builds) to connect.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SafetyAmberOnSoft,
+                            )
                         }
                     }
                 }
@@ -568,29 +540,14 @@ fun RedeemCodeScreen(
     initialStaffNumber: String,
     isLoading: Boolean,
     errorMessage: String?,
-    prototypeOwnerStaffNumber: String? = null,
-    prototypeOwnerActivationCode: String? = null,
     onSubmit: (staffNumber: String, code: String, newPin: String) -> Unit,
     onBack: () -> Unit,
     onClearError: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
 
-    val showPrototypeHint = isActivation &&
-        BuildConfig.DEBUG &&
-        !prototypeOwnerStaffNumber.isNullOrBlank() &&
-        !prototypeOwnerActivationCode.isNullOrBlank()
-
-    var staffNumber by remember {
-        mutableStateOf(
-            initialStaffNumber.ifBlank {
-                if (showPrototypeHint) prototypeOwnerStaffNumber.orEmpty() else ""
-            }
-        )
-    }
-    var code by remember {
-        mutableStateOf(if (showPrototypeHint) prototypeOwnerActivationCode.orEmpty() else "")
-    }
+    var staffNumber by remember { mutableStateOf(initialStaffNumber) }
+    var code by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -647,48 +604,6 @@ fun RedeemCodeScreen(
                 modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                if (showPrototypeHint) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = SafetyAmberSoft,
-                        contentColor = SafetyAmberOnSoft,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, SafetyAmber.copy(alpha = 0.45f)),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "Seeded prototype activation code (24h, one-time)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SafetyAmberOnSoft,
-                                )
-                                Text(
-                                    "Staff # $prototypeOwnerStaffNumber  •  Code $prototypeOwnerActivationCode",
-                                    fontFamily = MonoFontFamily,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                    color = SafetyAmberOnSoft,
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    staffNumber = prototypeOwnerStaffNumber.orEmpty()
-                                    code = prototypeOwnerActivationCode.orEmpty()
-                                    localError = null
-                                    onClearError()
-                                },
-                                modifier = Modifier.testTag("fill_prototype_code_button"),
-                            ) {
-                                Text("Fill", fontWeight = FontWeight.ExtraBold, color = KenGenSteelDeep)
-                            }
-                        }
-                    }
-                }
 
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
@@ -731,7 +646,7 @@ fun RedeemCodeScreen(
                         onClearError()
                     },
                     label = { Text("6-digit one-time code") },
-                    placeholder = { Text("123456") },
+                    placeholder = { Text("000000") },
                     leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.headlineMedium.copy(fontFamily = MonoFontFamily),

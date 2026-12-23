@@ -160,15 +160,12 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
             val ownerIsActivated = allStaff
                 .firstOrNull { it.staffNumber == GembaRepository.OWNER_STAFF_NUMBER }
                 ?.isActivated == true
-            val showOwnerProtoCode = BuildConfig.DEBUG && !ownerIsActivated
             when (val r = route) {
                 is GembaRoute.ActivateAccount -> RedeemCodeScreen(
                     isActivation = true,
                     initialStaffNumber = r.prefillStaff,
                     isLoading = authLoading,
                     errorMessage = authError,
-                    prototypeOwnerStaffNumber = if (showOwnerProtoCode) GembaRepository.OWNER_STAFF_NUMBER else null,
-                    prototypeOwnerActivationCode = if (showOwnerProtoCode) GembaRepository.OWNER_PROTOTYPE_ACTIVATION_CODE else null,
                     onSubmit = viewModel::activateAccount,
                     onBack = viewModel::navigateBack,
                     onClearError = viewModel::clearAuthError,

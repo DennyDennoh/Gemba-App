@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Handyman
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -1213,8 +1214,9 @@ private fun AttachmentCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val isLocalReady = !attachment.localPath.startsWith(com.example.data.remote.SupabaseCacheMapper.REMOTE_PATH_PREFIX)
             when {
-                isImage -> AsyncImage(
+                isImage && isLocalReady -> AsyncImage(
                     model = File(attachment.localPath),
                     contentDescription = attachment.fileName,
                     modifier = Modifier
@@ -1222,6 +1224,20 @@ private fun AttachmentCard(
                         .clip(RoundedCornerShape(8.dp)),
                     contentScale = ContentScale.Crop,
                 )
+                isImage -> Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.Image,
+                        contentDescription = "Image attachment (tap to download)",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
                 isVideo -> Box(
                     modifier = Modifier
                         .size(56.dp)

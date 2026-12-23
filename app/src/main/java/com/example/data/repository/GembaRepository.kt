@@ -5,26 +5,21 @@ import android.net.Uri
 import com.example.core.export.ExportTaskBundle
 import com.example.core.export.GembaExportBuilder
 import com.example.core.files.GembaAttachmentHelper
-import com.example.core.security.PinHasher
 import com.example.core.time.EatDateTime
 import com.example.data.local.AlertEntity
-import com.example.data.local.AuthCredentialEntity
 import com.example.data.local.GembaDao
 import com.example.data.local.OfflineActionEntity
-import com.example.data.local.OneTimeCodeEntity
 import com.example.data.local.StaffProfileEntity
 import com.example.data.local.TaskAttachmentEntity
 import com.example.data.local.TaskCommentEntity
 import com.example.data.local.TaskEntity
 import com.example.data.local.TaskHistoryEntity
 import com.example.data.local.TaskPersonEntity
-import com.example.data.local.UserRoleEntity
 import com.example.data.model.BackendResult
 import com.example.data.model.CodePurpose
 import com.example.data.model.CommentKind
 import com.example.data.model.EffectiveRole
 import com.example.data.model.ExportFilters
-import com.example.data.model.HistoryEventType
 import com.example.data.model.IssuedCodeResult
 import com.example.data.model.OfflineQueueStatus
 import com.example.data.model.StaffStatus
@@ -32,115 +27,134 @@ import com.example.data.model.StaffWithRole
 import com.example.data.model.TaskPersonRelation
 import com.example.data.model.TaskStatus
 import com.example.data.model.TaskSummary
+import com.example.data.remote.RemoteStaffSession
+import com.example.data.remote.SupabaseApi
+import com.example.data.remote.SupabaseCacheMapper
+import com.example.data.remote.SupabaseResult
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
 /**
- * Server-style repository enforcing ALL RBAC permissions, access windows,
- * PBKDF2 PIN hashing, 5-attempt lockouts, first-click-wins concurrency,
- * audit logging, alert triggers, and FIFO offline queue replay.
+ * Supabase-backed repository where Room serves strictly as an offline cache.
+ *
+ * - Auth (sign-in, activation, reset, refresh) runs exclusively through `gemba-auth`.
+ * - Staff, roles, tasks, comments, attachments, history, alerts, and export logs run
+ *   through Supabase PostgREST + RPC functions under Row Level Security.
+ * - No hardcoded activation codes exist anywhere in this class.
  */
 class GembaRepository(
     private val context: Context,
     private val dao: GembaDao,
+    private val supabase: SupabaseApi,
 ) {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
 
+    private val syncMutex = Mutex()
+
+    @Volatile private var activeAuthToken: String? = null
+    @Volatile private var activeStaffId: String? = null
+    @Volatile private var staffIdByUpper: Map<String, String> = emptyMap()
+    @Volatile private var canonicalByUpper: Map<String, String> = emptyMap()
+    @Volatile private var pendingPeriodIdByUpper: Map<String, String> = emptyMap()
+
     companion object {
         const val OWNER_STAFF_NUMBER = "KGN71590"
-        const val OWNER_NAME = "Dennis Githinji"
-        const val OWNER_PROTOTYPE_ACTIVATION_CODE = "123456"
-        private const val OWNER_ACTIVATION_TTL_MILLIS = 24L * 60L * 60_000L
-        private const val CODE_TTL_MILLIS = 30L * 60_000L
-        private const val MAX_LOCKOUT_ATTEMPTS = 5
+    }
+
+    fun isBackendConfigured(): Boolean = supabase.isConfigured
+
+    fun setSessionContext(token: String?, staffId: String?) {
+        activeAuthToken = token
+        activeStaffId = staffId
+    }
+
+    suspend fun clearCache() {
+        syncMutex.withLock {
+            dao.clearAlerts()
+            dao.clearTaskHistory()
+            dao.clearTaskAttachments()
+            dao.clearSyncedComments()
+            dao.clearTaskPeople()
+            dao.clearTasks()
+            dao.clearUserRoles()
+            dao.clearStaffProfiles()
+            dao.clearAuthCredentials()
+            dao.clearOneTimeCodes()
+            staffIdByUpper = emptyMap()
+            canonicalByUpper = emptyMap()
+            pendingPeriodIdByUpper = emptyMap()
+        }
     }
 
     /**
-     * Seeds the initial Owner account (KGN71590) with no PIN set yet and a
-     * single-use 24-hour activation code (123456, stored salted/hashed).
+     * Pulls the RLS-scoped snapshot from Supabase and refreshes the local Room cache.
+     * Preserves any queued offline actions and unsent local comments.
      */
-    suspend fun ensureSeeded() {
-        val now = System.currentTimeMillis()
-        // Owner active window starts well in the past so any task they create is always visible.
-        val ownerStart = EatDateTime.parseDateInput("01/01/2024") ?: (now - 86_400_000L * 365L)
-
-        if (dao.getStaff(OWNER_STAFF_NUMBER) == null) {
-            dao.upsertStaff(
-                StaffProfileEntity(
-                    staffNumber = OWNER_STAFF_NUMBER,
-                    internalIdentity = PinHasher.toInternalIdentity(OWNER_STAFF_NUMBER),
-                    name = OWNER_NAME,
-                    status = StaffStatus.ACTIVE.name,
-                    accessStartMillis = ownerStart,
-                    accessEndMillis = null,
-                    proposedBy = null,
-                    approvedOrDeclinedBy = null,
-                    createdAtMillis = now,
-                    updatedAtMillis = now,
-                )
-            )
+    suspend fun syncFromSupabase(token: String? = activeAuthToken): BackendResult<Unit> {
+        val jwt = token?.takeIf { it.isNotBlank() }
+            ?: return BackendResult.Error("Sign in to sync with the server.")
+        if (!supabase.isConfigured) {
+            return BackendResult.Error("Supabase is not configured in this build.")
         }
 
-        if (dao.getRole(OWNER_STAFF_NUMBER) == null) {
-            dao.upsertRole(
-                UserRoleEntity(
-                    staffNumber = OWNER_STAFF_NUMBER,
-                    isOwner = true,
-                    isAssistantManager = true,
-                    isSupervisor = false,
-                    updatedBy = OWNER_STAFF_NUMBER,
-                    updatedAtMillis = now,
+        return syncMutex.withLock {
+            when (val res = supabase.fetchSnapshot(jwt)) {
+                is SupabaseResult.Failure -> BackendResult.Error(
+                    res.message,
+                    isConflict = res.isConflict,
                 )
-            )
-        }
+                is SupabaseResult.Success -> {
+                    val existingLocalAttachments = dao.getAllTasks()
+                        .flatMap { dao.getAttachments(it.id) }
+                        .filter { !it.localPath.startsWith(SupabaseCacheMapper.REMOTE_PATH_PREFIX) && File(it.localPath).exists() }
+                        .associate { it.id to it.localPath }
 
-        val cred = dao.getCredential(OWNER_STAFF_NUMBER)
-        if (cred == null) {
-            dao.upsertCredential(
-                AuthCredentialEntity(
-                    staffNumber = OWNER_STAFF_NUMBER,
-                    pinHash = "",
-                    pinSalt = "",
-                    failedAttempts = 0,
-                    isLocked = false,
-                    isActivated = false,
-                    updatedAtMillis = now,
-                )
-            )
-        }
+                    val mapped = SupabaseCacheMapper.map(res.data, existingLocalAttachments)
+                    staffIdByUpper = mapped.staffIdByUpperNumber
+                    canonicalByUpper = mapped.canonicalStaffNumberByUpper
+                    pendingPeriodIdByUpper = mapped.pendingPeriodIdByUpperNumber
 
-        // Seed a one-time 24-hour activation code if the Owner has not activated yet.
-        val needsActivation = dao.getCredential(OWNER_STAFF_NUMBER)?.isActivated != true
-        if (needsActivation) {
-            val activeCodes = dao.getUnusedCodesFor(OWNER_STAFF_NUMBER, CodePurpose.ACTIVATE.name)
-                .filter { it.expiresAtMillis > now }
-            if (activeCodes.isEmpty()) {
-                val salt = PinHasher.generateSaltHex()
-                dao.insertCode(
-                    OneTimeCodeEntity(
-                        id = UUID.randomUUID().toString(),
-                        staffNumber = OWNER_STAFF_NUMBER,
-                        purpose = CodePurpose.ACTIVATE.name,
-                        codeHash = PinHasher.hashSecret(OWNER_PROTOTYPE_ACTIVATION_CODE, salt),
-                        codeSalt = salt,
-                        issuedBy = OWNER_STAFF_NUMBER,
-                        issuedAtMillis = now,
-                        expiresAtMillis = now + OWNER_ACTIVATION_TTL_MILLIS,
-                    )
-                )
+                    val pendingComments = dao.getPendingComments()
+
+                    dao.clearAlerts()
+                    dao.clearTaskHistory()
+                    dao.clearTaskAttachments()
+                    dao.clearSyncedComments()
+                    dao.clearTaskPeople()
+                    dao.clearTasks()
+                    dao.clearUserRoles()
+                    dao.clearStaffProfiles()
+
+                    dao.upsertAllStaff(mapped.staffProfiles)
+                    dao.upsertAllRoles(mapped.userRoles)
+                    dao.upsertAllTasks(mapped.tasks)
+                    dao.upsertAllTaskPeople(mapped.taskPeople)
+                    dao.upsertAllComments(mapped.comments)
+                    if (pendingComments.isNotEmpty()) {
+                        dao.upsertAllComments(pendingComments)
+                    }
+                    dao.upsertAllAttachments(mapped.attachments)
+                    dao.upsertAllHistory(mapped.history)
+                    dao.upsertAllAlerts(mapped.alerts)
+
+                    BackendResult.Success(Unit)
+                }
             }
         }
     }
 
-    // --- Reactive Observations ---
+    // --- Reactive Observations (from Room offline cache) ---
 
     fun observeAllStaffWithRoles(): Flow<List<StaffWithRole>> = combine(
         dao.observeAllStaff(),
@@ -164,7 +178,7 @@ class GembaRepository(
                 isOwner = r?.isOwner == true,
                 isAssistantManager = r?.isAssistantManager == true,
                 isSupervisor = r?.isSupervisor == true,
-                isActivated = c?.isActivated == true,
+                isActivated = c?.isActivated ?: (p.status == StaffStatus.ACTIVE.name),
                 isLocked = c?.isLocked == true,
                 failedAttempts = c?.failedAttempts ?: 0,
             )
@@ -216,28 +230,6 @@ class GembaRepository(
     fun observeUnreadAlertCount(staffNumber: String): Flow<Int> = dao.observeUnreadAlertCount(staffNumber)
     fun observeActiveQueue(): Flow<List<OfflineActionEntity>> = dao.observeActiveQueue()
 
-    suspend fun getStaffWithRole(staffNumber: String): StaffWithRole? {
-        val p = dao.getStaff(staffNumber) ?: return null
-        val r = dao.getRole(staffNumber)
-        val c = dao.getCredential(staffNumber)
-        return StaffWithRole(
-            staffNumber = p.staffNumber,
-            name = p.name,
-            internalIdentity = p.internalIdentity,
-            status = StaffStatus.fromRaw(p.status),
-            accessStartMillis = p.accessStartMillis,
-            accessEndMillis = p.accessEndMillis,
-            proposedBy = p.proposedBy,
-            approvedOrDeclinedBy = p.approvedOrDeclinedBy,
-            isOwner = r?.isOwner == true,
-            isAssistantManager = r?.isAssistantManager == true,
-            isSupervisor = r?.isSupervisor == true,
-            isActivated = c?.isActivated == true,
-            isLocked = c?.isLocked == true,
-            failedAttempts = c?.failedAttempts ?: 0,
-        )
-    }
-
     private fun isTaskInAccessWindow(staff: StaffProfileEntity, task: TaskEntity): Boolean {
         val afterStart = task.createdAtMillis >= staff.accessStartMillis
         val beforeEnd = staff.accessEndMillis == null || task.createdAtMillis <= staff.accessEndMillis
@@ -285,64 +277,35 @@ class GembaRepository(
         )
     }
 
-    // --- Authentication (online-only) ---
+    // --- Authentication (gemba-auth Edge Function) ---
 
-    suspend fun signIn(rawStaffNumber: String, pin: String, isOnline: Boolean): BackendResult<StaffWithRole> {
+    suspend fun signIn(
+        rawStaffNumber: String,
+        pin: String,
+        isOnline: Boolean,
+    ): BackendResult<RemoteStaffSession> {
         if (!isOnline) {
             return BackendResult.Error("Sign in requires an internet connection.")
         }
-        val staffNumber = PinHasher.normalizeStaffNumber(rawStaffNumber)
-        if (!PinHasher.isValidStaffNumber(staffNumber)) {
-            return BackendResult.Error("We can\u2019t find that staff number. Ask a supervisor.")
+        val cleanStaff = rawStaffNumber.trim()
+        if (cleanStaff.length < 3) {
+            return BackendResult.Error("Enter a valid staff number.")
         }
-        if (!PinHasher.isValidPin(pin)) {
+        if (!Regex("^\\d{4}$").matches(pin.trim())) {
             return BackendResult.Error("Enter your 4-digit PIN.")
         }
-        val profile = dao.getStaff(staffNumber)
-            ?: return BackendResult.Error("We can\u2019t find that staff number. Ask a supervisor.")
 
-        when (StaffStatus.fromRaw(profile.status)) {
-            StaffStatus.PENDING -> return BackendResult.Error("Your staff entry is pending supervisor approval and cannot be activated yet.")
-            StaffStatus.DECLINED -> return BackendResult.Error("Your staff entry was declined. Ask a supervisor for help.")
-            StaffStatus.REMOVED -> return BackendResult.Error("Your access has been removed. Ask a supervisor if you need access restored.")
-            StaffStatus.ACTIVE -> Unit
-        }
-
-        val cred = dao.getCredential(staffNumber)
-            ?: return BackendResult.Error("This account is not activated yet. Tap Activate account with your code.")
-
-        if (!cred.isActivated || cred.pinHash.isBlank()) {
-            return BackendResult.Error("This account is not activated yet. Tap Activate account with your code.")
-        }
-        if (cred.isLocked) {
-            return BackendResult.Error("Account locked after 5 wrong attempts. Ask a supervisor or assistant manager for a reset code.")
-        }
-
-        val verified = PinHasher.verifySecret(pin, cred.pinSalt, cred.pinHash)
-        if (!verified) {
-            val attempts = cred.failedAttempts + 1
-            val locked = attempts >= MAX_LOCKOUT_ATTEMPTS
-            dao.upsertCredential(
-                cred.copy(
-                    failedAttempts = attempts,
-                    isLocked = locked,
-                    updatedAtMillis = System.currentTimeMillis(),
-                )
-            )
-            return if (locked) {
-                BackendResult.Error("Account locked after 5 wrong attempts. Ask a supervisor or assistant manager for a reset code.")
-            } else {
-                val left = MAX_LOCKOUT_ATTEMPTS - attempts
-                BackendResult.Error("Staff number or PIN is incorrect. $left attempt${if (left == 1) "" else "s"} left before lockout.")
+        return when (val res = supabase.signIn(cleanStaff, pin)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                val session = res.data
+                setSessionContext(session.token, session.staffId)
+                // Seed immediate user row in Room cache before full snapshot finishes
+                cacheSessionProfile(session)
+                syncFromSupabase(session.token)
+                BackendResult.Success(session)
             }
         }
-
-        if (cred.failedAttempts != 0) {
-            dao.upsertCredential(cred.copy(failedAttempts = 0, updatedAtMillis = System.currentTimeMillis()))
-        }
-        val swr = getStaffWithRole(staffNumber)
-            ?: return BackendResult.Error("We can\u2019t find that staff number. Ask a supervisor.")
-        return BackendResult.Success(swr)
     }
 
     suspend fun redeemOneTimeCode(
@@ -351,97 +314,83 @@ class GembaRepository(
         newPin: String,
         purpose: CodePurpose,
         isOnline: Boolean,
-    ): BackendResult<StaffWithRole> {
+    ): BackendResult<RemoteStaffSession> {
         if (!isOnline) {
             return BackendResult.Error("Account activation and PIN reset require an internet connection.")
         }
-        val staffNumber = PinHasher.normalizeStaffNumber(rawStaffNumber)
+        val cleanStaff = rawStaffNumber.trim()
         val code = rawCode.trim()
-        if (!PinHasher.isValidStaffNumber(staffNumber)) {
-            return BackendResult.Error("We can\u2019t find that staff number. Ask a supervisor.")
+        if (cleanStaff.length < 3) {
+            return BackendResult.Error("Enter a valid staff number.")
         }
         if (!Regex("^\\d{6}$").matches(code)) {
             return BackendResult.Error("Enter the 6-digit code given by your supervisor.")
         }
-        if (!PinHasher.isValidPin(newPin)) {
+        if (!Regex("^\\d{4}$").matches(newPin.trim())) {
             return BackendResult.Error("Choose a 4-digit numeric PIN.")
         }
 
-        val profile = dao.getStaff(staffNumber)
-            ?: return BackendResult.Error("We can\u2019t find that staff number. Ask a supervisor.")
-
-        when (StaffStatus.fromRaw(profile.status)) {
-            StaffStatus.PENDING -> return BackendResult.Error("This staff number is pending supervisor approval and cannot be activated yet.")
-            StaffStatus.DECLINED -> return BackendResult.Error("This staff number was declined. Ask a supervisor.")
-            StaffStatus.REMOVED -> return BackendResult.Error("Your access has been removed. Ask a supervisor.")
-            StaffStatus.ACTIVE -> Unit
+        return when (val res = supabase.setPinWithCode(cleanStaff, code, newPin)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                val session = res.data
+                if (purpose == CodePurpose.ACTIVATE) {
+                    setSessionContext(session.token, session.staffId)
+                    cacheSessionProfile(session)
+                    syncFromSupabase(session.token)
+                }
+                BackendResult.Success(session)
+            }
         }
+    }
 
-        val now = System.currentTimeMillis()
-        val candidates = dao.getUnusedCodesFor(staffNumber, purpose.name)
-        if (candidates.isEmpty()) {
-            return BackendResult.Error("No active code found for this account. Ask a supervisor or assistant manager to issue a new code.")
+    suspend fun refreshSession(token: String): SupabaseResult<RemoteStaffSession> {
+        val res = supabase.refreshSession(token)
+        if (res is SupabaseResult.Success) {
+            setSessionContext(res.data.token, res.data.staffId)
+            cacheSessionProfile(res.data)
         }
-
-        val matched = candidates.firstOrNull { candidate ->
-            PinHasher.verifySecret(code, candidate.codeSalt, candidate.codeHash)
-        } ?: return BackendResult.Error("Invalid code. Check the 6 digits and try again.")
-
-        if (now > matched.expiresAtMillis) {
-            return BackendResult.Error("That code has expired. Ask a supervisor for a new code.")
-        }
-
-        dao.markCodeUsed(matched.id, now)
-        val salt = PinHasher.generateSaltHex()
-        dao.upsertCredential(
-            AuthCredentialEntity(
-                staffNumber = staffNumber,
-                pinHash = PinHasher.hashSecret(newPin, salt),
-                pinSalt = salt,
-                failedAttempts = 0,
-                isLocked = false,
-                isActivated = true,
-                updatedAtMillis = now,
-            )
-        )
-        val swr = getStaffWithRole(staffNumber)!!
-        return BackendResult.Success(swr)
+        return res
     }
 
     suspend fun changeOwnPin(
-        actorStaffNumber: String,
-        currentPin: String,
-        newPin: String,
+        @Suppress("UNUSED_PARAMETER") actorStaffNumber: String,
+        @Suppress("UNUSED_PARAMETER") currentPin: String,
+        @Suppress("UNUSED_PARAMETER") newPin: String,
     ): BackendResult<Unit> {
-        val actor = dao.getStaff(actorStaffNumber)
-        if (actor == null || actor.status != StaffStatus.ACTIVE.name) {
-            return BackendResult.Error("Your access has been removed.")
-        }
-        if (!PinHasher.isValidPin(newPin)) {
-            return BackendResult.Error("New PIN must be exactly 4 digits.")
-        }
-        val cred = dao.getCredential(actorStaffNumber)
-            ?: return BackendResult.Error("Account credentials not found.")
-        if (!PinHasher.verifySecret(currentPin, cred.pinSalt, cred.pinHash)) {
-            return BackendResult.Error("Current PIN is incorrect.")
-        }
-        val salt = PinHasher.generateSaltHex()
-        dao.upsertCredential(
-            cred.copy(
-                pinHash = PinHasher.hashSecret(newPin, salt),
-                pinSalt = salt,
-                failedAttempts = 0,
-                isLocked = false,
-                updatedAtMillis = System.currentTimeMillis(),
-            )
-        )
-        return BackendResult.Success(Unit, notice = "PIN updated.")
+        return BackendResult.Error("Ask a Supervisor or Assistant Manager for a 6-digit reset code to change your PIN.")
     }
 
-    // --- Staff & Roles (Server-side RBAC enforced) ---
+    private suspend fun cacheSessionProfile(session: RemoteStaffSession) {
+        val key = SupabaseCacheMapper.normalizeKey(session.staffNumber)
+        val now = System.currentTimeMillis()
+        dao.upsertStaff(
+            StaffProfileEntity(
+                staffNumber = key,
+                internalIdentity = session.staffId,
+                name = session.fullName,
+                status = StaffStatus.ACTIVE.name,
+                accessStartMillis = session.accessStartMillis,
+                accessEndMillis = null,
+                createdAtMillis = session.accessStartMillis,
+                updatedAtMillis = now,
+            )
+        )
+        dao.upsertRole(
+            com.example.data.local.UserRoleEntity(
+                staffNumber = key,
+                isOwner = "owner" in session.roles,
+                isAssistantManager = "assistant_manager" in session.roles,
+                isSupervisor = "supervisor" in session.roles,
+                updatedBy = key,
+                updatedAtMillis = now,
+            )
+        )
+    }
+
+    // --- Staff & Roles (Supabase RPCs) ---
 
     suspend fun issueOneTimeCode(
-        actorStaffNumber: String,
         targetStaffNumber: String,
         purpose: CodePurpose,
         isOnline: Boolean,
@@ -449,43 +398,22 @@ class GembaRepository(
         if (!isOnline) {
             return BackendResult.Error("Issuing activation or reset codes requires an internet connection.")
         }
-        val actorRole = requireActiveRole(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        if (!actorRole.isSupervisor && !actorRole.isAssistantManager && !actorRole.isOwner) {
-            return BackendResult.Error("Only supervisors and assistant managers can issue codes.")
-        }
-        val target = dao.getStaff(targetStaffNumber)
-            ?: return BackendResult.Error("Staff member not found.")
-        if (target.status != StaffStatus.ACTIVE.name) {
-            return BackendResult.Error("Only active staff members can receive codes.")
-        }
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again to issue codes.")
+        val canonical = canonicalByUpper[SupabaseCacheMapper.normalizeKey(targetStaffNumber)] ?: targetStaffNumber.trim()
+        val purposeParam = if (purpose == CodePurpose.RESET_PIN) "reset" else "activation"
 
-        val now = System.currentTimeMillis()
-        dao.invalidateExistingCodes(targetStaffNumber, purpose.name, now)
-        val rawCode = PinHasher.generateOneTimeCode()
-        val salt = PinHasher.generateSaltHex()
-        val expiresAt = now + CODE_TTL_MILLIS
-        dao.insertCode(
-            OneTimeCodeEntity(
-                id = UUID.randomUUID().toString(),
-                staffNumber = targetStaffNumber,
-                purpose = purpose.name,
-                codeHash = PinHasher.hashSecret(rawCode, salt),
-                codeSalt = salt,
-                issuedBy = actorStaffNumber,
-                issuedAtMillis = now,
-                expiresAtMillis = expiresAt,
+        return when (val res = supabase.issueAuthCode(token, canonical, purposeParam)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> BackendResult.Success(
+                IssuedCodeResult(
+                    staffNumber = SupabaseCacheMapper.normalizeKey(res.data.staffNumber),
+                    staffName = res.data.fullName,
+                    code = res.data.code,
+                    purpose = if (res.data.purpose == "reset") CodePurpose.RESET_PIN else CodePurpose.ACTIVATE,
+                    expiresAtMillis = res.data.expiresAtMillis,
+                )
             )
-        )
-        return BackendResult.Success(
-            IssuedCodeResult(
-                staffNumber = target.staffNumber,
-                staffName = target.name,
-                code = rawCode,
-                purpose = purpose,
-                expiresAtMillis = expiresAt,
-            )
-        )
+        }
     }
 
     suspend fun proposeOrAddStaff(
@@ -495,117 +423,49 @@ class GembaRepository(
         addDirectly: Boolean,
         isOnline: Boolean,
     ): BackendResult<String> {
-        val staffNumber = PinHasher.normalizeStaffNumber(rawStaffNumber)
+        val cleanStaff = rawStaffNumber.trim()
+        val cleanKey = SupabaseCacheMapper.normalizeKey(cleanStaff)
         val name = rawName.trim()
-        if (!PinHasher.isValidStaffNumber(staffNumber)) {
-            return BackendResult.Error("Staff number must combine letters and numbers (3–16 characters, e.g. KG104).")
+        if (!Regex("^(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9]{3,32}$").matches(cleanStaff)) {
+            return BackendResult.Error("Staff number must combine letters and numbers (e.g. Kgn10422).")
         }
         if (name.length < 2) {
             return BackendResult.Error("Enter the staff member's full name.")
         }
 
         if (!isOnline) {
-            val payload = mapAdapter.toJson(
-                mapOf(
-                    "staffNumber" to staffNumber,
-                    "name" to name,
-                    "addDirectly" to addDirectly,
-                )
-            )
             dao.enqueueAction(
                 OfflineActionEntity(
                     actionType = "PROPOSE_OR_ADD_STAFF",
                     actorStaffNumber = actorStaffNumber,
-                    payloadJson = payload,
+                    payloadJson = mapAdapter.toJson(
+                        mapOf("staffNumber" to cleanStaff, "name" to name, "addDirectly" to addDirectly)
+                    ),
                     createdAtMillis = System.currentTimeMillis(),
                 )
             )
-            return BackendResult.Success(staffNumber, queuedOffline = true, notice = "Waiting to send")
+            return BackendResult.Success(cleanKey, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actorRole = requireActiveRole(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val actorProfile = dao.getStaff(actorStaffNumber)!!
-        val canDirect = actorRole.isSupervisor || actorRole.isAssistantManager || actorRole.isOwner
-        if (addDirectly && !canDirect) {
-            return BackendResult.Error("Only supervisors and assistant managers can add staff directly.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val res = if (addDirectly) {
+            supabase.addStaffDirect(token, cleanStaff, name)
+        } else {
+            supabase.proposeStaff(token, cleanStaff, name)
         }
-
-        val existing = dao.getStaff(staffNumber)
-        val now = System.currentTimeMillis()
-        if (existing != null) {
-            val st = StaffStatus.fromRaw(existing.status)
-            if (st == StaffStatus.PENDING) {
-                return BackendResult.Error(
-                    "A pending proposal already exists for $staffNumber (${existing.name}).",
-                    duplicateStaffNumber = staffNumber,
+        return when (res) {
+            is SupabaseResult.Failure -> {
+                val dup = if (res.message.contains("already", ignoreCase = true)) cleanKey else null
+                BackendResult.Error(res.message, duplicateStaffNumber = dup)
+            }
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(
+                    cleanKey,
+                    notice = if (addDirectly) "$name added to active staff." else "Proposal submitted for supervisor approval.",
                 )
             }
-            if (st == StaffStatus.ACTIVE) {
-                return BackendResult.Error("Staff number $staffNumber is already active (${existing.name}).")
-            }
-            if (addDirectly && canDirect) {
-                // Re-adding a removed or declined staff member starts a NEW access window.
-                dao.upsertStaff(
-                    existing.copy(
-                        name = name,
-                        status = StaffStatus.ACTIVE.name,
-                        accessStartMillis = now,
-                        accessEndMillis = null,
-                        approvedOrDeclinedBy = actorStaffNumber,
-                        updatedAtMillis = now,
-                    )
-                )
-                return BackendResult.Success(staffNumber, notice = "$name re-added with a new access window.")
-            } else {
-                return BackendResult.Error("Staff number $staffNumber was previously ${st.label.lowercase()}. Ask a supervisor to re-add them.")
-            }
         }
-
-        val status = if (addDirectly) StaffStatus.ACTIVE else StaffStatus.PENDING
-        dao.upsertStaff(
-            StaffProfileEntity(
-                staffNumber = staffNumber,
-                internalIdentity = PinHasher.toInternalIdentity(staffNumber),
-                name = name,
-                status = status.name,
-                accessStartMillis = now,
-                accessEndMillis = null,
-                proposedBy = if (addDirectly) null else actorStaffNumber,
-                approvedOrDeclinedBy = if (addDirectly) actorStaffNumber else null,
-                createdAtMillis = now,
-                updatedAtMillis = now,
-            )
-        )
-        dao.upsertCredential(
-            AuthCredentialEntity(
-                staffNumber = staffNumber,
-                isActivated = false,
-                updatedAtMillis = now,
-            )
-        )
-        dao.upsertRole(
-            UserRoleEntity(
-                staffNumber = staffNumber,
-                updatedBy = actorStaffNumber,
-                updatedAtMillis = now,
-            )
-        )
-
-        if (!addDirectly) {
-            notifyAllSupervisors(
-                title = "Staff addition proposed",
-                message = "${actorProfile.name} proposed $name ($staffNumber) for the staff list.",
-                taskId = null,
-                relatedStaffNumber = staffNumber,
-                eventType = "STAFF_PROPOSED",
-                exclude = actorStaffNumber,
-            )
-        }
-        return BackendResult.Success(
-            staffNumber,
-            notice = if (addDirectly) "$name added to active staff." else "Proposal submitted for supervisor approval.",
-        )
     }
 
     suspend fun reviewStaffProposal(
@@ -619,50 +479,31 @@ class GembaRepository(
                 OfflineActionEntity(
                     actionType = "REVIEW_STAFF",
                     actorStaffNumber = actorStaffNumber,
-                    payloadJson = mapAdapter.toJson(
-                        mapOf("target" to targetStaffNumber, "approve" to approve)
-                    ),
+                    payloadJson = mapAdapter.toJson(mapOf("target" to targetStaffNumber, "approve" to approve)),
                     createdAtMillis = System.currentTimeMillis(),
                 )
             )
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actorRole = requireActiveRole(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        if (!actorRole.isSupervisor && !actorRole.isOwner) {
-            return BackendResult.Error("Only supervisors can approve or decline staff proposals.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val key = SupabaseCacheMapper.normalizeKey(targetStaffNumber)
+        var periodId = pendingPeriodIdByUpper[key]
+        if (periodId == null) {
+            syncFromSupabase(token)
+            periodId = pendingPeriodIdByUpper[key]
         }
-        val target = dao.getStaff(targetStaffNumber)
-            ?: return BackendResult.Error("Staff entry not found.")
-        if (target.status != StaffStatus.PENDING.name) {
-            return BackendResult.Error("This proposal is already ${StaffStatus.fromRaw(target.status).label.lowercase()}.")
+        if (periodId == null) {
+            return BackendResult.Error("No pending proposal found for $targetStaffNumber.")
         }
-        val now = System.currentTimeMillis()
-        dao.upsertStaff(
-            target.copy(
-                status = if (approve) StaffStatus.ACTIVE.name else StaffStatus.DECLINED.name,
-                accessStartMillis = if (approve) now else target.accessStartMillis,
-                accessEndMillis = null,
-                approvedOrDeclinedBy = actorStaffNumber,
-                updatedAtMillis = now,
-            )
-        )
-        val actorName = dao.getStaff(actorStaffNumber)?.name ?: actorStaffNumber
-        target.proposedBy?.let { proposer ->
-            dao.insertAlert(
-                AlertEntity(
-                    id = UUID.randomUUID().toString(),
-                    recipientStaffNumber = proposer,
-                    title = if (approve) "Staff proposal approved" else "Staff proposal declined",
-                    message = "$actorName ${if (approve) "approved" else "declined"} ${target.name} (${target.staffNumber}).",
-                    relatedStaffNumber = target.staffNumber,
-                    eventType = if (approve) "STAFF_APPROVED" else "STAFF_DECLINED",
-                    createdAtMillis = now,
-                )
-            )
+
+        return when (val res = supabase.reviewStaffProposal(token, periodId, approve)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = if (approve) "Staff proposal approved." else "Staff proposal declined.")
+            }
         }
-        return BackendResult.Success(Unit, notice = if (approve) "${target.name} approved." else "${target.name} declined.")
     }
 
     suspend fun removeStaff(
@@ -682,64 +523,43 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actorRole = requireActiveRole(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        if (!actorRole.isSupervisor && !actorRole.isAssistantManager && !actorRole.isOwner) {
-            return BackendResult.Error("Only supervisors and assistant managers can remove staff.")
-        }
-        val targetRole = dao.getRole(targetStaffNumber)
-        if (targetRole?.isOwner == true) {
-            return BackendResult.Error("The Owner account cannot be removed.")
-        }
-        val target = dao.getStaff(targetStaffNumber)
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val staffId = resolveStaffId(targetStaffNumber, token)
             ?: return BackendResult.Error("Staff member not found.")
-        val now = System.currentTimeMillis()
-        dao.upsertStaff(
-            target.copy(
-                status = StaffStatus.REMOVED.name,
-                accessEndMillis = now,
-                updatedAtMillis = now,
-            )
-        )
-        return BackendResult.Success(Unit, notice = "${target.name} removed. Access cut immediately.")
+
+        return when (val res = supabase.removeStaff(token, staffId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Staff removed. Access cut immediately.")
+            }
+        }
     }
 
     suspend fun setStaffRoleFlag(
-        actorStaffNumber: String,
-        rawTargetStaffNumber: String,
+        targetStaffNumber: String,
         roleKind: EffectiveRole,
         enabled: Boolean,
     ): BackendResult<Unit> {
-        val actorRole = requireActiveRole(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        if (!actorRole.isAssistantManager && !actorRole.isOwner) {
-            return BackendResult.Error("Only assistant managers can modify roles.")
-        }
-        val targetSn = PinHasher.normalizeStaffNumber(rawTargetStaffNumber)
-        val target = dao.getStaff(targetSn)
-            ?: return BackendResult.Error("Staff number $targetSn is not on the staff list.")
-        if (target.status != StaffStatus.ACTIVE.name) {
-            return BackendResult.Error("Only active staff can hold elevated roles.")
-        }
-        val current = dao.getRole(targetSn) ?: UserRoleEntity(
-            staffNumber = targetSn,
-            updatedBy = actorStaffNumber,
-            updatedAtMillis = System.currentTimeMillis(),
-        )
-        if (roleKind == EffectiveRole.ASSISTANT_MANAGER && !enabled && current.isOwner) {
-            return BackendResult.Error("The Owner must keep the first Assistant Manager role.")
-        }
-        val updated = when (roleKind) {
-            EffectiveRole.SUPERVISOR -> current.copy(isSupervisor = enabled)
-            EffectiveRole.ASSISTANT_MANAGER -> current.copy(isAssistantManager = enabled)
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val roleParam = when (roleKind) {
+            EffectiveRole.SUPERVISOR -> "supervisor"
+            EffectiveRole.ASSISTANT_MANAGER -> "assistant_manager"
             else -> return BackendResult.Error("Only Supervisor and Assistant Manager roles can be edited.")
-        }.copy(updatedBy = actorStaffNumber, updatedAtMillis = System.currentTimeMillis())
+        }
+        val staffId = resolveStaffId(targetStaffNumber, token)
+            ?: return BackendResult.Error("Staff number $targetStaffNumber is not on the staff list.")
 
-        dao.upsertRole(updated)
-        return BackendResult.Success(Unit, notice = "Roles updated for ${target.name}.")
+        return when (val res = supabase.setStaffRole(token, staffId, roleParam, enabled)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Roles updated.")
+            }
+        }
     }
 
-    // --- Task Lifecycle (Offline-queueable) ---
+    // --- Task Lifecycle ---
 
     suspend fun createTask(
         actorStaffNumber: String,
@@ -750,26 +570,25 @@ class GembaRepository(
     ): BackendResult<String> {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return BackendResult.Error("Enter a task title.")
-        val taskId = existingTaskId ?: UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
         val endDue = EatDateTime.endOfDayEat(dueDateMillis)
+        val localTempId = existingTaskId ?: "pending-${UUID.randomUUID()}"
 
         if (!isOnline) {
+            val now = System.currentTimeMillis()
             dao.enqueueAction(
                 OfflineActionEntity(
                     actionType = "CREATE_TASK",
                     actorStaffNumber = actorStaffNumber,
-                    taskId = taskId,
+                    taskId = localTempId,
                     payloadJson = mapAdapter.toJson(
-                        mapOf("taskId" to taskId, "title" to cleanTitle, "dueDateMillis" to endDue)
+                        mapOf("taskId" to localTempId, "title" to cleanTitle, "dueDateMillis" to endDue)
                     ),
                     createdAtMillis = now,
                 )
             )
-            // Optimistically create locally so user can open detail & add comments/attachments offline
             dao.upsertTask(
                 TaskEntity(
-                    id = taskId,
+                    id = localTempId,
                     title = cleanTitle,
                     status = TaskStatus.OPEN.name,
                     dueDateMillis = endDue,
@@ -778,33 +597,21 @@ class GembaRepository(
                     updatedAtMillis = now,
                 )
             )
-            return BackendResult.Success(taskId, queuedOffline = true, notice = "Waiting to send")
+            return BackendResult.Success(localTempId, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        dao.upsertTask(
-            TaskEntity(
-                id = taskId,
-                title = cleanTitle,
-                status = TaskStatus.OPEN.name,
-                dueDateMillis = endDue,
-                createdBy = actor.staffNumber,
-                createdAtMillis = now,
-                updatedAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.CREATED.name,
-                actorStaffNumber = actor.staffNumber,
-                summary = "Task created: \"$cleanTitle\" (due ${EatDateTime.formatDate(endDue)})",
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(taskId)
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val creatorId = activeStaffId ?: resolveStaffId(actorStaffNumber, token)
+            ?: return BackendResult.Error("Could not resolve your staff profile.")
+
+        return when (val res = supabase.createTask(token, cleanTitle, endDue, creatorId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                if (localTempId.startsWith("pending-")) dao.deleteTaskById(localTempId)
+                syncFromSupabase(token)
+                BackendResult.Success(res.data)
+            }
+        }
     }
 
     suspend fun editTaskHeader(
@@ -824,64 +631,24 @@ class GembaRepository(
                     actionType = "EDIT_HEADER",
                     actorStaffNumber = actorStaffNumber,
                     taskId = taskId,
-                    payloadJson = mapAdapter.toJson(
-                        mapOf("title" to cleanTitle, "dueDateMillis" to endDue)
-                    ),
+                    payloadJson = mapAdapter.toJson(mapOf("title" to cleanTitle, "dueDateMillis" to endDue)),
                     createdAtMillis = System.currentTimeMillis(),
                 )
             )
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) {
-            return BackendResult.Error("This task is not available to you.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.editTaskHeader(token, taskId, cleanTitle, endDue)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Task updated.")
+            }
         }
-        if (task.status == TaskStatus.RESOLVED.name) {
-            return BackendResult.Error("Resolved tasks are read-only.")
-        }
-        val canEdit = task.createdBy == actorStaffNumber || role?.isSupervisor == true || role?.isOwner == true
-        if (!canEdit) {
-            return BackendResult.Error("Only the task creator or a Supervisor can edit the title or due date.")
-        }
-
-        val now = System.currentTimeMillis()
-        if (task.title != cleanTitle) {
-            dao.insertHistory(
-                TaskHistoryEntity(
-                    id = UUID.randomUUID().toString(),
-                    taskId = taskId,
-                    eventType = HistoryEventType.TITLE_EDITED.name,
-                    actorStaffNumber = actorStaffNumber,
-                    summary = "Title changed from \"${task.title}\" to \"$cleanTitle\"",
-                    createdAtMillis = now,
-                )
-            )
-        }
-        if (EatDateTime.formatDate(task.dueDateMillis) != EatDateTime.formatDate(endDue)) {
-            dao.insertHistory(
-                TaskHistoryEntity(
-                    id = UUID.randomUUID().toString(),
-                    taskId = taskId,
-                    eventType = HistoryEventType.DUE_DATE_EDITED.name,
-                    actorStaffNumber = actorStaffNumber,
-                    summary = "Due date changed from ${EatDateTime.formatDate(task.dueDateMillis)} to ${EatDateTime.formatDate(endDue)}",
-                    createdAtMillis = now,
-                )
-            )
-        }
-        dao.upsertTask(task.copy(title = cleanTitle, dueDateMillis = endDue, updatedAtMillis = now))
-        return BackendResult.Success(Unit, notice = "Task updated.")
     }
 
-    suspend fun pickUpTask(
-        actorStaffNumber: String,
-        taskId: String,
-        isOnline: Boolean,
-    ): BackendResult<Unit> {
+    suspend fun pickUpTask(actorStaffNumber: String, taskId: String, isOnline: Boolean): BackendResult<Unit> {
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -895,42 +662,14 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) {
-            return BackendResult.Error("This task is not available to you.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.pickUpTask(token, taskId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "You are now working on this task.")
+            }
         }
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.SUSPENDED) {
-            return BackendResult.Error("Suspended tasks cannot be picked up. Only a Supervisor can modify the task back to Open.")
-        }
-        if (st == TaskStatus.MARKED_COMPLETE || st == TaskStatus.ACCEPTED || st == TaskStatus.RESOLVED) {
-            return BackendResult.Error("Cannot pick up a task that is already ${st.label.lowercase()}.")
-        }
-        val now = System.currentTimeMillis()
-        dao.insertTaskPerson(
-            TaskPersonEntity(
-                taskId = taskId,
-                staffNumber = actorStaffNumber,
-                relation = TaskPersonRelation.WORKING.name,
-                addedBy = actorStaffNumber,
-                addedAtMillis = now,
-            )
-        )
-        val newStatus = if (st == TaskStatus.OPEN) TaskStatus.IN_PROGRESS else st
-        dao.upsertTask(task.copy(status = newStatus.name, updatedAtMillis = now))
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.PICKED_UP.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "${actor.name} picked up the task",
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(Unit, notice = "You are now working on this task.")
     }
 
     suspend fun addComment(
@@ -943,7 +682,7 @@ class GembaRepository(
     ): BackendResult<String> {
         val clean = text.trim()
         if (clean.isEmpty()) return BackendResult.Error("Enter a comment.")
-        val commentId = existingCommentId ?: UUID.randomUUID().toString()
+        val tempId = existingCommentId ?: "pending-${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
 
         if (!isOnline) {
@@ -952,13 +691,13 @@ class GembaRepository(
                     actionType = "COMMENT",
                     actorStaffNumber = actorStaffNumber,
                     taskId = taskId,
-                    payloadJson = mapAdapter.toJson(mapOf("commentId" to commentId, "text" to clean)),
+                    payloadJson = mapAdapter.toJson(mapOf("commentId" to tempId, "text" to clean)),
                     createdAtMillis = now,
                 )
             )
             dao.insertComment(
                 TaskCommentEntity(
-                    id = commentId,
+                    id = tempId,
                     taskId = taskId,
                     authorStaffNumber = actorStaffNumber,
                     text = clean,
@@ -967,51 +706,21 @@ class GembaRepository(
                     pendingSync = true,
                 )
             )
-            return BackendResult.Success(commentId, queuedOffline = true, notice = "Waiting to send")
+            return BackendResult.Success(tempId, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) {
-            return BackendResult.Error("This task is not available to you.")
-        }
-        if (task.status == TaskStatus.RESOLVED.name) {
-            return BackendResult.Error("Resolved tasks are read-only.")
-        }
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val authorId = activeStaffId ?: resolveStaffId(actorStaffNumber, token)
+            ?: return BackendResult.Error("Could not resolve your staff profile.")
 
-        dao.insertComment(
-            TaskCommentEntity(
-                id = commentId,
-                taskId = taskId,
-                authorStaffNumber = actorStaffNumber,
-                text = clean,
-                kind = kind.name,
-                createdAtMillis = now,
-                pendingSync = false,
-            )
-        )
-        dao.upsertTask(task.copy(updatedAtMillis = now))
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.COMMENTED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = clean.take(120),
-                createdAtMillis = now,
-            )
-        )
-        // Every comment alerts all supervisors (including on tasks already marked complete).
-        notifyAllSupervisors(
-            title = "New comment on task",
-            message = "${actor.name} commented on \"${task.title}\": ${clean.take(80)}",
-            taskId = taskId,
-            relatedStaffNumber = null,
-            eventType = "COMMENT_POSTED",
-            exclude = null,
-        )
-        return BackendResult.Success(commentId)
+        return when (val res = supabase.insertComment(token, taskId, authorId, clean)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                if (tempId.startsWith("pending-")) dao.deleteCommentById(tempId)
+                syncFromSupabase(token)
+                BackendResult.Success(res.data)
+            }
+        }
     }
 
     suspend fun addAttachment(
@@ -1020,25 +729,42 @@ class GembaRepository(
         uri: Uri,
         commentId: String? = null,
     ): BackendResult<TaskAttachmentEntity> {
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) {
-            return BackendResult.Error("This task is not available to you.")
-        }
-        if (task.status == TaskStatus.RESOLVED.name) {
-            return BackendResult.Error("Resolved tasks are read-only.")
-        }
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again to upload attachments.")
+        val uploaderId = activeStaffId ?: resolveStaffId(actorStaffNumber, token)
+            ?: return BackendResult.Error("Could not resolve your staff profile.")
         val count = dao.countAttachments(taskId)
         if (count >= GembaAttachmentHelper.MAX_FILES_PER_TASK) {
             return BackendResult.Error("Maximum of 10 files per task reached.")
         }
+
         val copied = GembaAttachmentHelper.copyUriToAppStorage(context, uri)
             .getOrElse { return BackendResult.Error(it.message ?: "Could not attach file.") }
 
-        val now = System.currentTimeMillis()
+        val safeName = copied.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
+        val storagePath = "$taskId/${UUID.randomUUID()}_$safeName"
+
+        val uploadRes = supabase.uploadTaskFile(token, storagePath, File(copied.localPath), copied.mimeType)
+        if (uploadRes is SupabaseResult.Failure) {
+            return BackendResult.Error(uploadRes.message)
+        }
+
+        val metaRes = supabase.insertAttachmentMetadata(
+            token = token,
+            taskId = taskId,
+            commentId = commentId,
+            uploadedByStaffId = uploaderId,
+            storagePath = storagePath,
+            fileName = copied.fileName,
+            mimeType = copied.mimeType,
+            sizeBytes = copied.sizeBytes,
+        )
+        if (metaRes is SupabaseResult.Failure) {
+            return BackendResult.Error(metaRes.message)
+        }
+
+        val newId = (metaRes as SupabaseResult.Success).data
         val att = TaskAttachmentEntity(
-            id = UUID.randomUUID().toString(),
+            id = newId,
             taskId = taskId,
             commentId = commentId,
             fileName = copied.fileName,
@@ -1046,21 +772,34 @@ class GembaRepository(
             sizeBytes = copied.sizeBytes,
             localPath = copied.localPath,
             uploadedBy = actorStaffNumber,
-            uploadedAtMillis = now,
+            uploadedAtMillis = System.currentTimeMillis(),
         )
         dao.insertAttachment(att)
-        dao.upsertTask(task.copy(updatedAtMillis = now))
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.ATTACHMENT_ADDED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Attached ${copied.fileName} (${GembaAttachmentHelper.formatFileSize(copied.sizeBytes)})",
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(att, notice = "${copied.fileName} attached.")
+        syncFromSupabase(token)
+        return BackendResult.Success(att, notice = "${copied.fileName} uploaded.")
+    }
+
+    /** Downloads a remote `supabase://...` attachment into app cache for viewing/exporting. */
+    suspend fun ensureAttachmentLocal(attachment: TaskAttachmentEntity): BackendResult<File> {
+        if (!attachment.localPath.startsWith(SupabaseCacheMapper.REMOTE_PATH_PREFIX)) {
+            val file = File(attachment.localPath)
+            if (file.exists()) return BackendResult.Success(file)
+        }
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again to download this file.")
+        val storagePath = attachment.localPath.removePrefix(SupabaseCacheMapper.REMOTE_PATH_PREFIX)
+        val safeName = attachment.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val dest = File(context.cacheDir, "attachments_cache/${attachment.id}_$safeName")
+        if (dest.exists() && dest.length() > 0L) {
+            dao.insertAttachment(attachment.copy(localPath = dest.absolutePath))
+            return BackendResult.Success(dest)
+        }
+        return when (val res = supabase.downloadTaskFile(token, storagePath, dest)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message)
+            is SupabaseResult.Success -> {
+                dao.insertAttachment(attachment.copy(localPath = res.data.absolutePath))
+                BackendResult.Success(res.data)
+            }
+        }
     }
 
     suspend fun suspendTask(
@@ -1071,7 +810,6 @@ class GembaRepository(
     ): BackendResult<Unit> {
         val clean = reason.trim()
         if (clean.isEmpty()) return BackendResult.Error("A comment is required to suspend a task.")
-
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1085,45 +823,14 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.RESOLVED || st == TaskStatus.ACCEPTED || st == TaskStatus.MARKED_COMPLETE) {
-            return BackendResult.Error("Cannot suspend a task that is ${st.label.lowercase()}.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.suspendTask(token, taskId, clean)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Task suspended.")
+            }
         }
-        val now = System.currentTimeMillis()
-        dao.upsertTask(task.copy(status = TaskStatus.SUSPENDED.name, suspendedReason = clean, updatedAtMillis = now))
-        dao.insertComment(
-            TaskCommentEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                authorStaffNumber = actorStaffNumber,
-                text = "Suspended: $clean",
-                kind = CommentKind.SUSPEND.name,
-                createdAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.SUSPENDED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Suspended — $clean",
-                createdAtMillis = now,
-            )
-        )
-        notifyAllSupervisors(
-            title = "Task suspended",
-            message = "${actor.name} suspended \"${task.title}\": ${clean.take(80)}",
-            taskId = taskId,
-            relatedStaffNumber = null,
-            eventType = "TASK_SUSPENDED",
-            exclude = null,
-        )
-        return BackendResult.Success(Unit, notice = "Task suspended.")
     }
 
     suspend fun assignOrReassignTask(
@@ -1134,7 +841,6 @@ class GembaRepository(
     ): BackendResult<Unit> {
         val cleanList = assigneeStaffNumbers.distinct()
         if (cleanList.isEmpty()) return BackendResult.Error("Select at least one active staff member.")
-
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1148,61 +854,22 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.RESOLVED) return BackendResult.Error("Resolved tasks are read-only.")
-
-        val allowed = role?.isSupervisor == true || role?.isOwner == true
-        if (!allowed) {
-            return BackendResult.Error("Only supervisors can assign or reassign tasks.")
-        }
-
-        val now = System.currentTimeMillis()
-        dao.clearTaskPeopleByRelation(taskId, TaskPersonRelation.ASSIGNED.name)
-        val names = mutableListOf<String>()
-        cleanList.forEach { sn ->
-            val sp = dao.getStaff(sn)
-            if (sp != null && sp.status == StaffStatus.ACTIVE.name) {
-                dao.insertTaskPerson(
-                    TaskPersonEntity(
-                        taskId = taskId,
-                        staffNumber = sn,
-                        relation = TaskPersonRelation.ASSIGNED.name,
-                        addedBy = actorStaffNumber,
-                        addedAtMillis = now,
-                    )
-                )
-                names.add(sp.name)
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        // Existing live assign_task RPC supports one active assignee at a time.
+        val staffId = resolveStaffId(cleanList.first(), token)
+            ?: return BackendResult.Error("Selected staff member not found.")
+        return when (val res = supabase.assignTask(token, taskId, staffId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                val note = if (cleanList.size > 1) {
+                    "Assigned to ${cleanList.first()} (live server supports 1 active assignee per task)."
+                } else {
+                    "Task assigned."
+                }
+                BackendResult.Success(Unit, notice = note)
             }
         }
-        if (names.isEmpty()) return BackendResult.Error("No valid active staff selected.")
-
-        dao.upsertTask(
-            task.copy(
-                assignedBy = actorStaffNumber,
-                updatedAtMillis = now,
-            )
-        )
-        val event = if (task.assignedBy != null) {
-            HistoryEventType.REASSIGNED
-        } else {
-            HistoryEventType.ASSIGNED
-        }
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = event.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "${event.label} to ${names.joinToString(", ")}",
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(Unit, notice = "Assigned to ${names.joinToString(", ")}.")
     }
 
     suspend fun markComplete(
@@ -1213,7 +880,6 @@ class GembaRepository(
     ): BackendResult<Unit> {
         val wo = workOrderNumber.trim()
         if (wo.isEmpty()) return BackendResult.Error("A work order number is required to mark complete.")
-
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1227,93 +893,17 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.SUSPENDED) {
-            return BackendResult.Error("Suspended tasks cannot be marked complete. Only a Supervisor can modify the task back to Open.")
-        }
-        if (st == TaskStatus.RESOLVED || st == TaskStatus.ACCEPTED || st == TaskStatus.MARKED_COMPLETE) {
-            return BackendResult.Error("Task is already ${st.label.lowercase()}.")
-        }
-        if (task.requiresNewWorkOrder && !task.latestWorkOrderNumber.isNullOrBlank() &&
-            wo.equals(task.latestWorkOrderNumber, ignoreCase = true)
-        ) {
-            return BackendResult.Error("After a modification, enter a new work order number.")
-        }
-
-        val now = System.currentTimeMillis()
-        val existingPeople = dao.getTaskPeople(taskId)
-        // Ensure completer is recorded in WORKING too if they weren't already
-        dao.insertTaskPerson(
-            TaskPersonEntity(
-                taskId = taskId,
-                staffNumber = actorStaffNumber,
-                relation = TaskPersonRelation.WORKING.name,
-                addedBy = actorStaffNumber,
-                addedAtMillis = now,
-            )
-        )
-        // All other workers become Contributors
-        existingPeople
-            .filter { it.relation == TaskPersonRelation.WORKING.name && it.staffNumber != actorStaffNumber }
-            .forEach { worker ->
-                dao.insertTaskPerson(
-                    TaskPersonEntity(
-                        taskId = taskId,
-                        staffNumber = worker.staffNumber,
-                        relation = TaskPersonRelation.CONTRIBUTOR.name,
-                        addedBy = actorStaffNumber,
-                        addedAtMillis = now,
-                    )
-                )
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.markTaskComplete(token, taskId, wo)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Marked complete (WO: $wo).")
             }
-
-        dao.upsertTask(
-            task.copy(
-                status = TaskStatus.MARKED_COMPLETE.name,
-                latestWorkOrderNumber = wo,
-                completedBy = actorStaffNumber,
-                completedAtMillis = now,
-                acceptedBy = null,
-                acceptedAtMillis = null,
-                modifiedComment = null,
-                modifiedBy = null,
-                modifiedAtMillis = null,
-                requiresNewWorkOrder = false,
-                suspendedReason = null,
-                updatedAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.MARKED_COMPLETE.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Marked complete by ${actor.name}",
-                workOrderNumber = wo,
-                createdAtMillis = now,
-            )
-        )
-        notifyAllSupervisors(
-            title = "Task ready to accept",
-            message = "${actor.name} marked \"${task.title}\" complete (WO: $wo).",
-            taskId = taskId,
-            relatedStaffNumber = null,
-            eventType = "TASK_COMPLETED",
-            exclude = null,
-        )
-        return BackendResult.Success(Unit, notice = "Marked complete (WO: $wo).")
+        }
     }
 
-    suspend fun acceptTask(
-        actorStaffNumber: String,
-        taskId: String,
-        isOnline: Boolean,
-    ): BackendResult<Unit> {
+    suspend fun acceptTask(actorStaffNumber: String, taskId: String, isOnline: Boolean): BackendResult<Unit> {
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1327,62 +917,17 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        if (role?.isSupervisor != true && role?.isOwner != true) {
-            return BackendResult.Error("Only supervisors can accept completed tasks.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.acceptTask(token, taskId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Task accepted.")
+            }
         }
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.ACCEPTED) {
-            val winnerName = task.acceptedBy?.let { dao.getStaff(it)?.name ?: it } ?: "another supervisor"
-            return BackendResult.Error("Already accepted by $winnerName.", isConflict = true)
-        }
-        if (st == TaskStatus.RESOLVED) {
-            val winnerName = task.resolvedBy?.let { dao.getStaff(it)?.name ?: it } ?: "an assistant manager"
-            return BackendResult.Error("Already resolved by $winnerName.", isConflict = true)
-        }
-        if (st != TaskStatus.MARKED_COMPLETE) {
-            return BackendResult.Error("Only tasks marked complete can be accepted.")
-        }
-
-        val now = System.currentTimeMillis()
-        dao.upsertTask(
-            task.copy(
-                status = TaskStatus.ACCEPTED.name,
-                acceptedBy = actorStaffNumber,
-                acceptedAtMillis = now,
-                updatedAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.ACCEPTED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Accepted by ${actor.name}",
-                workOrderNumber = task.latestWorkOrderNumber,
-                createdAtMillis = now,
-            )
-        )
-        notifyAllAssistantManagers(
-            title = "Task ready to resolve",
-            message = "${actor.name} accepted \"${task.title}\".",
-            taskId = taskId,
-            eventType = "TASK_ACCEPTED",
-        )
-        return BackendResult.Success(Unit, notice = "Task accepted.")
     }
 
-    suspend fun resolveTask(
-        actorStaffNumber: String,
-        taskId: String,
-        isOnline: Boolean,
-    ): BackendResult<Unit> {
+    suspend fun resolveTask(actorStaffNumber: String, taskId: String, isOnline: Boolean): BackendResult<Unit> {
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1396,45 +941,14 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        if (role?.isAssistantManager != true && role?.isOwner != true) {
-            return BackendResult.Error("Only assistant managers can resolve accepted tasks.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.resolveTask(token, taskId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Task resolved.")
+            }
         }
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-
-        val st = TaskStatus.fromRaw(task.status)
-        if (st == TaskStatus.RESOLVED) {
-            val winnerName = task.resolvedBy?.let { dao.getStaff(it)?.name ?: it } ?: "another assistant manager"
-            return BackendResult.Error("Already resolved by $winnerName.", isConflict = true)
-        }
-        if (st != TaskStatus.ACCEPTED) {
-            return BackendResult.Error("Only accepted tasks can be resolved.")
-        }
-
-        val now = System.currentTimeMillis()
-        dao.upsertTask(
-            task.copy(
-                status = TaskStatus.RESOLVED.name,
-                resolvedBy = actorStaffNumber,
-                resolvedAtMillis = now,
-                updatedAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.RESOLVED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Resolved & closed by ${actor.name}",
-                workOrderNumber = task.latestWorkOrderNumber,
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(Unit, notice = "Task resolved.")
     }
 
     suspend fun modifyTask(
@@ -1455,11 +969,7 @@ class GembaRepository(
                     actorStaffNumber = actorStaffNumber,
                     taskId = taskId,
                     payloadJson = mapAdapter.toJson(
-                        mapOf(
-                            "newDueDateMillis" to endDue,
-                            "comment" to cleanComment,
-                            "assignees" to reassignees,
-                        )
+                        mapOf("newDueDateMillis" to endDue, "comment" to cleanComment, "assignees" to reassignees)
                     ),
                     createdAtMillis = System.currentTimeMillis(),
                 )
@@ -1467,128 +977,29 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (!isTaskInAccessWindow(actor, task)) return BackendResult.Error("This task is not available to you.")
-
-        val st = TaskStatus.fromRaw(task.status)
-        val allowed = ((st == TaskStatus.MARKED_COMPLETE || st == TaskStatus.SUSPENDED) && (role?.isSupervisor == true || role?.isOwner == true)) ||
-            (st == TaskStatus.ACCEPTED && (role?.isAssistantManager == true || role?.isOwner == true))
-        if (!allowed) {
-            return BackendResult.Error("Modify is available to Supervisors at Suspended or Marked complete, and Assistant Managers at Accepted.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        val currentTitle = dao.getTask(taskId)?.title ?: return BackendResult.Error("Task not found.")
+        val modRes = supabase.modifyTask(token, taskId, currentTitle, endDue)
+        if (modRes is SupabaseResult.Failure) {
+            return BackendResult.Error(modRes.message, isConflict = modRes.isConflict)
         }
 
-        val now = System.currentTimeMillis()
-        val previousAcceptedBy = task.acceptedBy
-        val previousPeople = dao.getTaskPeople(taskId)
-
-        // Preserve previous active workers as Contributors, then clear WORKING so
-        // either the assigned staff or any other active staff can pick the Open task up.
-        previousPeople
-            .filter { it.relation == TaskPersonRelation.WORKING.name }
-            .forEach { worker ->
-                dao.insertTaskPerson(
-                    TaskPersonEntity(
-                        taskId = taskId,
-                        staffNumber = worker.staffNumber,
-                        relation = TaskPersonRelation.CONTRIBUTOR.name,
-                        addedBy = actorStaffNumber,
-                        addedAtMillis = now,
-                    )
-                )
-            }
-        dao.clearTaskPeopleByRelation(taskId, TaskPersonRelation.WORKING.name)
-
-        if (reassignees.isNotEmpty()) {
-            dao.clearTaskPeopleByRelation(taskId, TaskPersonRelation.ASSIGNED.name)
-            reassignees.distinct().forEach { sn ->
-                val sp = dao.getStaff(sn)
-                if (sp != null && sp.status == StaffStatus.ACTIVE.name) {
-                    dao.insertTaskPerson(
-                        TaskPersonEntity(
-                            taskId = taskId,
-                            staffNumber = sn,
-                            relation = TaskPersonRelation.ASSIGNED.name,
-                            addedBy = actorStaffNumber,
-                            addedAtMillis = now,
-                        )
-                    )
-                }
-            }
-        }
-
+        // Preserve modification note as a task comment (since live modify_task takes title + due_date).
         val note = cleanComment.ifBlank { "Returned to Open for pickup and rework." }
-        dao.upsertTask(
-            task.copy(
-                status = TaskStatus.OPEN.name,
-                dueDateMillis = endDue,
-                suspendedReason = null,
-                modifiedComment = note,
-                modifiedBy = actorStaffNumber,
-                modifiedAtMillis = now,
-                acceptedBy = null,
-                acceptedAtMillis = null,
-                requiresNewWorkOrder = !task.latestWorkOrderNumber.isNullOrBlank(),
-                updatedAtMillis = now,
+        val authorId = activeStaffId ?: resolveStaffId(actorStaffNumber, token)
+        if (authorId != null) {
+            supabase.insertComment(
+                token,
+                taskId,
+                authorId,
+                "Modified (due ${EatDateTime.formatDate(endDue)}): $note",
             )
-        )
-        dao.insertComment(
-            TaskCommentEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                authorStaffNumber = actorStaffNumber,
-                text = "Modified (due ${EatDateTime.formatDate(endDue)}): $note",
-                kind = CommentKind.MODIFY.name,
-                createdAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.MODIFIED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Modified — returned to Open, new due ${EatDateTime.formatDate(endDue)}. $note",
-                workOrderNumber = task.latestWorkOrderNumber,
-                createdAtMillis = now,
-            )
-        )
-
-        // Alert previous workers, assignees, completer/accepter, and modifying supervisor
-        val currentPeople = dao.getTaskPeople(taskId)
-        val recipients = buildSet {
-            previousPeople.forEach { add(it.staffNumber) }
-            currentPeople.forEach { add(it.staffNumber) }
-            task.completedBy?.let { add(it) }
-            previousAcceptedBy?.let { add(it) }
-            if (role?.isSupervisor == true) add(actorStaffNumber)
         }
-        recipients.forEach { recipient ->
-            val sp = dao.getStaff(recipient)
-            if (sp?.status == StaffStatus.ACTIVE.name) {
-                dao.insertAlert(
-                    AlertEntity(
-                        id = UUID.randomUUID().toString(),
-                        recipientStaffNumber = recipient,
-                        title = "Task modified",
-                        message = "${actor.name} returned \"${task.title}\" to Open: ${note.take(80)}",
-                        taskId = taskId,
-                        eventType = "TASK_MODIFIED",
-                        createdAtMillis = now,
-                    )
-                )
-            }
-        }
+        syncFromSupabase(token)
         return BackendResult.Success(Unit, notice = "Task modified and returned to Open.")
     }
 
-    suspend fun reopenTask(
-        actorStaffNumber: String,
-        taskId: String,
-        isOnline: Boolean,
-    ): BackendResult<Unit> {
+    suspend fun reopenTask(actorStaffNumber: String, taskId: String, isOnline: Boolean): BackendResult<Unit> {
         if (!isOnline) {
             dao.enqueueAction(
                 OfflineActionEntity(
@@ -1602,45 +1013,31 @@ class GembaRepository(
             return BackendResult.Success(Unit, queuedOffline = true, notice = "Waiting to send")
         }
 
-        val actor = requireActiveStaff(actorStaffNumber)
-            ?: return BackendResult.Error("Your access has been removed.")
-        val role = dao.getRole(actorStaffNumber)
-        if (role?.isAssistantManager != true && role?.isOwner != true) {
-            return BackendResult.Error("Only assistant managers can reopen resolved tasks.")
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
+        return when (val res = supabase.reopenTask(token, taskId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
+            is SupabaseResult.Success -> {
+                syncFromSupabase(token)
+                BackendResult.Success(Unit, notice = "Task reopened.")
+            }
         }
-        val task = dao.getTask(taskId) ?: return BackendResult.Error("This task is not available to you.")
-        if (task.status != TaskStatus.RESOLVED.name) {
-            return BackendResult.Error("Only resolved tasks can be reopened.")
-        }
-        val now = System.currentTimeMillis()
-        dao.upsertTask(
-            task.copy(
-                status = TaskStatus.IN_PROGRESS.name,
-                resolvedBy = null,
-                resolvedAtMillis = null,
-                requiresNewWorkOrder = true,
-                updatedAtMillis = now,
-            )
-        )
-        dao.insertHistory(
-            TaskHistoryEntity(
-                id = UUID.randomUUID().toString(),
-                taskId = taskId,
-                eventType = HistoryEventType.REOPENED.name,
-                actorStaffNumber = actorStaffNumber,
-                summary = "Reopened by ${actor.name}",
-                createdAtMillis = now,
-            )
-        )
-        return BackendResult.Success(Unit, notice = "Task reopened.")
     }
 
     // --- Alerts ---
 
-    suspend fun markAlertRead(alertId: String) = dao.markAlertRead(alertId)
-    suspend fun markAllAlertsRead(staffNumber: String) = dao.markAllAlertsRead(staffNumber)
+    suspend fun markAlertRead(alertId: String) {
+        dao.markAlertRead(alertId)
+        val token = activeAuthToken ?: return
+        supabase.markAlertRead(token, alertId)
+    }
 
-    // --- Offline Queue Sync (FIFO) ---
+    suspend fun markAllAlertsRead(staffNumber: String) {
+        dao.markAllAlertsRead(staffNumber)
+        val token = activeAuthToken ?: return
+        supabase.markAllAlertsRead(token)
+    }
+
+    // --- Offline Queue Sync (FIFO replay to Supabase) ---
 
     suspend fun syncPendingQueue(): List<String> {
         val pending = dao.getPendingQueue()
@@ -1748,7 +1145,7 @@ class GembaRepository(
 
     suspend fun dismissQueueNotice(id: Long) = dao.deleteQueueAction(id)
 
-    // --- Export Work History (Online-only, strictly scoped to exporter's access window) ---
+    // --- Export Work History (Online-only, profile-isolated, logged via Supabase log_export) ---
 
     suspend fun exportWorkHistory(
         actorStaffNumber: String,
@@ -1759,7 +1156,10 @@ class GembaRepository(
         if (!isOnline) {
             return BackendResult.Error("Export requires an internet connection.")
         }
-        val actor = requireActiveStaff(actorStaffNumber)
+        val token = activeAuthToken ?: return BackendResult.Error("Sign in again to export.")
+        syncFromSupabase(token)
+
+        val actor = dao.getStaff(actorStaffNumber)?.takeIf { it.status == StaffStatus.ACTIVE.name }
             ?: return BackendResult.Error("Your access has been removed.")
 
         val start = EatDateTime.startOfDayEat(filters.startDateMillis)
@@ -1796,11 +1196,15 @@ class GembaRepository(
         }
 
         val bundles = matchingTasks.map { task ->
+            val attachments = dao.getAttachments(task.id).map { att ->
+                val resolved = ensureAttachmentLocal(att)
+                if (resolved is BackendResult.Success) att.copy(localPath = resolved.data.absolutePath) else att
+            }
             ExportTaskBundle(
                 task = task,
                 people = dao.getTaskPeople(task.id),
                 comments = dao.getComments(task.id),
-                attachments = dao.getAttachments(task.id),
+                attachments = attachments,
                 history = dao.getHistoryAsc(task.id),
             )
         }
@@ -1815,15 +1219,15 @@ class GembaRepository(
                 rangeLabel = rangeLabel,
                 onProgress = onProgress,
             )
-            dao.insertHistory(
-                TaskHistoryEntity(
-                    id = UUID.randomUUID().toString(),
-                    taskId = null,
-                    eventType = HistoryEventType.EXPORT.name,
-                    actorStaffNumber = actorStaffNumber,
-                    summary = "Exported ${bundles.size} tasks ($rangeLabel)",
-                    createdAtMillis = System.currentTimeMillis(),
-                )
+            supabase.logExport(
+                token,
+                JSONObject()
+                    .put("start_date", SupabaseApi.formatPgDate(start))
+                    .put("end_date", SupabaseApi.formatPgDate(end))
+                    .put("status", filters.statusFilter?.name ?: JSONObject.NULL)
+                    .put("assignee", filters.assigneeFilter ?: JSONObject.NULL)
+                    .put("work_order", filters.workOrderFilter.ifBlank { JSONObject.NULL })
+                    .put("task_count", bundles.size),
             )
             BackendResult.Success(zipFile)
         } catch (e: Exception) {
@@ -1831,71 +1235,10 @@ class GembaRepository(
         }
     }
 
-    // --- Helpers ---
-
-    private suspend fun requireActiveStaff(staffNumber: String): StaffProfileEntity? {
-        val sp = dao.getStaff(staffNumber) ?: return null
-        return sp.takeIf { it.status == StaffStatus.ACTIVE.name }
-    }
-
-    private suspend fun requireActiveRole(staffNumber: String): UserRoleEntity? {
-        requireActiveStaff(staffNumber) ?: return null
-        return dao.getRole(staffNumber)
-    }
-
-    private suspend fun notifyAllSupervisors(
-        title: String,
-        message: String,
-        taskId: String?,
-        relatedStaffNumber: String?,
-        eventType: String,
-        exclude: String?,
-    ) {
-        val now = System.currentTimeMillis()
-        val roles = dao.getAllRoles().filter { it.isSupervisor }
-        roles.forEach { r ->
-            if (r.staffNumber == exclude) return@forEach
-            val sp = dao.getStaff(r.staffNumber)
-            if (sp?.status == StaffStatus.ACTIVE.name) {
-                dao.insertAlert(
-                    AlertEntity(
-                        id = UUID.randomUUID().toString(),
-                        recipientStaffNumber = r.staffNumber,
-                        title = title,
-                        message = message,
-                        taskId = taskId,
-                        relatedStaffNumber = relatedStaffNumber,
-                        eventType = eventType,
-                        createdAtMillis = now,
-                    )
-                )
-            }
-        }
-    }
-
-    private suspend fun notifyAllAssistantManagers(
-        title: String,
-        message: String,
-        taskId: String?,
-        eventType: String,
-    ) {
-        val now = System.currentTimeMillis()
-        val roles = dao.getAllRoles().filter { it.isAssistantManager || it.isOwner }
-        roles.forEach { r ->
-            val sp = dao.getStaff(r.staffNumber)
-            if (sp?.status == StaffStatus.ACTIVE.name) {
-                dao.insertAlert(
-                    AlertEntity(
-                        id = UUID.randomUUID().toString(),
-                        recipientStaffNumber = r.staffNumber,
-                        title = title,
-                        message = message,
-                        taskId = taskId,
-                        eventType = eventType,
-                        createdAtMillis = now,
-                    )
-                )
-            }
-        }
+    private suspend fun resolveStaffId(staffNumber: String, token: String): String? {
+        val key = SupabaseCacheMapper.normalizeKey(staffNumber)
+        staffIdByUpper[key]?.let { return it }
+        syncFromSupabase(token)
+        return staffIdByUpper[key]
     }
 }

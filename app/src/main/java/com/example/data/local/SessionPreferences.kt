@@ -15,6 +15,8 @@ private val Context.gembaDataStore: DataStore<Preferences> by preferencesDataSto
 
 data class SessionState(
     val signedInStaffNumber: String? = null,
+    val staffId: String? = null,
+    val authToken: String? = null,
     val sessionExpiresAtMillis: Long = 0L,
     val viewAsRole: String? = null, // Owner prototype testing switcher
     val simulateOffline: Boolean = false,
@@ -24,6 +26,8 @@ data class SessionState(
 class SessionPreferences(private val context: Context) {
     private object Keys {
         val STAFF_NUMBER = stringPreferencesKey("staff_number")
+        val STAFF_ID = stringPreferencesKey("staff_id")
+        val AUTH_TOKEN = stringPreferencesKey("auth_token")
         val SESSION_EXPIRES = longPreferencesKey("session_expires")
         val VIEW_AS_ROLE = stringPreferencesKey("view_as_role")
         val SIMULATE_OFFLINE = booleanPreferencesKey("simulate_offline")
@@ -33,6 +37,8 @@ class SessionPreferences(private val context: Context) {
     val sessionFlow: Flow<SessionState> = context.gembaDataStore.data.map { prefs ->
         SessionState(
             signedInStaffNumber = prefs[Keys.STAFF_NUMBER],
+            staffId = prefs[Keys.STAFF_ID],
+            authToken = prefs[Keys.AUTH_TOKEN],
             sessionExpiresAtMillis = prefs[Keys.SESSION_EXPIRES] ?: 0L,
             viewAsRole = prefs[Keys.VIEW_AS_ROLE],
             simulateOffline = prefs[Keys.SIMULATE_OFFLINE] ?: false,
@@ -40,12 +46,21 @@ class SessionPreferences(private val context: Context) {
         )
     }
 
-    suspend fun saveSession(staffNumber: String, ttlMillis: Long = 12 * 60 * 60_000L) {
-        val expires = System.currentTimeMillis() + ttlMillis
+    suspend fun saveSession(
+        staffNumber: String,
+        staffId: String? = null,
+        authToken: String? = null,
+        expiresAtMillis: Long? = null,
+        ttlMillis: Long = 12 * 60 * 60_000L,
+        preserveViewAs: Boolean = false,
+    ) {
+        val expires = expiresAtMillis ?: (System.currentTimeMillis() + ttlMillis)
         context.gembaDataStore.edit { prefs ->
             prefs[Keys.STAFF_NUMBER] = staffNumber
+            if (!staffId.isNullOrBlank()) prefs[Keys.STAFF_ID] = staffId else prefs.remove(Keys.STAFF_ID)
+            if (!authToken.isNullOrBlank()) prefs[Keys.AUTH_TOKEN] = authToken else prefs.remove(Keys.AUTH_TOKEN)
             prefs[Keys.SESSION_EXPIRES] = expires
-            prefs.remove(Keys.VIEW_AS_ROLE)
+            if (!preserveViewAs) prefs.remove(Keys.VIEW_AS_ROLE)
         }
     }
 
@@ -72,6 +87,8 @@ class SessionPreferences(private val context: Context) {
     suspend fun clearSession(preserveLastRoute: String? = null) {
         context.gembaDataStore.edit { prefs ->
             prefs.remove(Keys.STAFF_NUMBER)
+            prefs.remove(Keys.STAFF_ID)
+            prefs.remove(Keys.AUTH_TOKEN)
             prefs.remove(Keys.SESSION_EXPIRES)
             prefs.remove(Keys.VIEW_AS_ROLE)
             if (preserveLastRoute != null) prefs[Keys.LAST_ROUTE] = preserveLastRoute
