@@ -40,9 +40,10 @@ import com.example.ui.theme.SafetyCrimson
 @Composable
 fun AddTaskDialog(
     onDismiss: () -> Unit,
-    onCreate: (title: String, dueDateMillis: Long) -> Unit,
+    onCreate: (title: String, description: String?, dueDateMillis: Long) -> Unit,
 ) {
     var title by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
     var dueDate by remember { mutableLongStateOf(EatDateTime.startOfDayEat(System.currentTimeMillis())) }
     val isPast = EatDateTime.isPastCalendarDay(dueDate)
 
@@ -50,7 +51,10 @@ fun AddTaskDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add task", style = MaterialTheme.typography.headlineMedium) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -58,6 +62,15 @@ fun AddTaskDialog(
                     placeholder = { Text("e.g. Inspect Unit 3 cooling valve") },
                     modifier = Modifier.fillMaxWidth().testTag("add_task_title_input"),
                     maxLines = 3,
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description (optional)") },
+                    placeholder = { Text("Add scope, location, safety notes, or extra details") },
+                    modifier = Modifier.fillMaxWidth().testTag("add_task_description_input"),
+                    minLines = 3,
+                    maxLines = 6,
                 )
                 EatDatePickerField(
                     label = "Due date (EAT) *",
@@ -70,7 +83,7 @@ fun AddTaskDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onCreate(title, dueDate) },
+                onClick = { onCreate(title, description.trim().takeIf { it.isNotEmpty() }, dueDate) },
                 enabled = title.trim().isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = KenGenSteel, contentColor = Color.White),
                 modifier = Modifier.heightIn(min = 48.dp).testTag("add_task_save_button"),
@@ -320,11 +333,13 @@ fun ModifyTaskDialog(
 @Composable
 fun EditTaskHeaderDialog(
     initialTitle: String,
+    initialDescription: String?,
     initialDueMillis: Long,
     onDismiss: () -> Unit,
-    onSubmit: (title: String, dueDateMillis: Long) -> Unit,
+    onSubmit: (title: String, description: String?, dueDateMillis: Long) -> Unit,
 ) {
     var title by remember { mutableStateOf(initialTitle) }
+    var description by remember { mutableStateOf(initialDescription.orEmpty()) }
     var due by remember { mutableLongStateOf(initialDueMillis) }
     val isPast = EatDateTime.isPastCalendarDay(due)
 
@@ -332,12 +347,25 @@ fun EditTaskHeaderDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit task", style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("Task title *") },
                     modifier = Modifier.fillMaxWidth().testTag("edit_task_title_input"),
+                    maxLines = 3,
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description (optional)") },
+                    placeholder = { Text("Add scope, location, safety notes, or extra details") },
+                    modifier = Modifier.fillMaxWidth().testTag("edit_task_description_input"),
+                    minLines = 3,
+                    maxLines = 6,
                 )
                 EatDatePickerField(
                     label = "Due date (EAT) *",
@@ -356,10 +384,10 @@ fun EditTaskHeaderDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSubmit(title, due) },
+                onClick = { onSubmit(title, description.trim(), due) },
                 enabled = title.trim().isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = KenGenSteel, contentColor = Color.White),
-                modifier = Modifier.heightIn(min = 48.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("edit_task_save_button"),
             ) {
                 Text("Save changes")
             }

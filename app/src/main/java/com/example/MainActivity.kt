@@ -45,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +60,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.OfflineQueueStatus
 import com.example.data.repository.GembaRepository
@@ -85,6 +90,8 @@ import com.example.ui.theme.KenGenTopBarSubtitle
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SafetyAmber
 import com.example.ui.theme.SafetyCrimson
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -114,11 +121,13 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
     val session by viewModel.session.collectAsStateWithLifecycle()
     val activeQueue by viewModel.activeQueue.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncingQueue.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val authLoading by viewModel.authLoading.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val savedExports by viewModel.savedExports.collectAsStateWithLifecycle()
     val issuedCode by viewModel.issuedCode.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -154,6 +163,28 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
         route is GembaRoute.SignIn ||
         route is GembaRoute.ActivateAccount ||
         route is GembaRoute.ResetPin
+
+    // Auto-refresh immediately when returning to the foreground
+    DisposableEffect(lifecycleOwner, isAuthRoute) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !isAuthRoute) {
+                viewModel.refreshData(isManual = false, minIntervalMillis = 2_000L)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Auto-refresh every 30 seconds while signed in and open
+    LaunchedEffect(lifecycleOwner, isAuthRoute) {
+        if (isAuthRoute) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                delay(30_000L)
+                viewModel.refreshData(isManual = false)
+            }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (isAuthRoute) {
@@ -385,7 +416,7 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
                             onResolve = { viewModel.resolveTask(r.taskId) },
                             onModify = { due, comment, assignees -> viewModel.modifyTask(r.taskId, due, comment, assignees) },
                             onReopen = { viewModel.reopenTask(r.taskId) },
-                            onEditHeader = { title, due -> viewModel.editTaskHeader(r.taskId, title, due) },
+                            onEditHeader = { title, description, due -> viewModel.editTaskHeader(r.taskId, title, description, due) },
                         )
                     }
 
@@ -394,9 +425,11 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
                         effectiveRole = effectiveRole,
                         alerts = alerts,
                         unreadAlerts = unreadAlerts,
+                        isRefreshing = isRefreshing,
                         onBack = viewModel::navigateBack,
                         onHomeClick = { viewModel.navigate(GembaRoute.TaskBoard) },
                         onMenuClick = openMenu,
+                        onRefresh = { viewModel.refreshData(isManual = true) },
                         onViewAsClick = { showViewAsDialog = true },
                         onAlertClick = viewModel::openAlert,
                         onMarkAllRead = viewModel::markAllAlertsRead,
@@ -410,11 +443,13 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
                         unreadAlerts = unreadAlerts,
                         isOnline = isOnline,
                         isSyncing = isSyncing,
+                        isRefreshing = isRefreshing,
                         pendingQueueCount = pendingCount,
                         onBack = viewModel::navigateBack,
                         onHomeClick = { viewModel.navigate(GembaRoute.TaskBoard) },
                         onMenuClick = openMenu,
                         onAlertsClick = { viewModel.navigate(GembaRoute.AlertsInbox) },
+                        onRefresh = { viewModel.refreshData(isManual = true) },
                         onViewAsClick = { showViewAsDialog = true },
                         onSyncQueue = viewModel::syncOfflineQueue,
                         onProposeOrAddStaff = viewModel::proposeOrAddStaff,
@@ -469,9 +504,11 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
                         unreadAlerts = unreadAlerts,
                         isOnline = isOnline,
                         isSyncing = isSyncing,
+                        isRefreshing = isRefreshing,
                         activeQueue = activeQueue,
                         onMenuClick = openMenu,
                         onAlertsClick = { viewModel.navigate(GembaRoute.AlertsInbox) },
+                        onRefresh = { viewModel.refreshData(isManual = true) },
                         onExportClick = {
                             viewModel.resetExportState()
                             showExportDialog = true
@@ -510,9 +547,9 @@ private fun GembaRoot(viewModel: GembaViewModel = viewModel()) {
     if (showAddTaskDialog) {
         AddTaskDialog(
             onDismiss = { showAddTaskDialog = false },
-            onCreate = { title, due ->
+            onCreate = { title, description, due ->
                 showAddTaskDialog = false
-                viewModel.createTask(title, due) {}
+                viewModel.createTask(title, description, due) {}
             },
         )
     }

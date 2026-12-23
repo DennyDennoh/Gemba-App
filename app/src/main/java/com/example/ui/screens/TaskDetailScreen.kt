@@ -157,7 +157,7 @@ fun TaskDetailScreen(
     onResolve: () -> Unit,
     onModify: (Long, String, List<String>) -> Unit,
     onReopen: () -> Unit,
-    onEditHeader: (String, Long) -> Unit,
+    onEditHeader: (String, String?, Long) -> Unit,
 ) {
     val context = LocalContext.current
     val staffNames = remember(allStaff) { allStaff.associate { it.staffNumber to it.name } }
@@ -336,7 +336,7 @@ fun TaskDetailScreen(
                         (task.createdBy == currentUser.staffNumber || effectiveRole == EffectiveRole.SUPERVISOR || currentUser.isSupervisor || currentUser.isOwner)
                     if (canEditHeader) {
                         IconButton(onClick = { showEditDialog = true }, modifier = Modifier.testTag("edit_task_header_button")) {
-                            Icon(Icons.Default.Edit, contentDescription = "Edit title or due date")
+                            Icon(Icons.Default.Edit, contentDescription = "Edit task details")
                         }
                     }
                 },
@@ -436,6 +436,14 @@ fun TaskDetailScreen(
                                 style = MaterialTheme.typography.headlineMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
+                            if (!task.description.isNullOrBlank()) {
+                                Text(
+                                    text = task.description,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("task_detail_description"),
+                                )
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1126,11 +1134,12 @@ fun TaskDetailScreen(
     if (showEditDialog && task != null) {
         EditTaskHeaderDialog(
             initialTitle = task.title,
+            initialDescription = task.description,
             initialDueMillis = task.dueDateMillis,
             onDismiss = { showEditDialog = false },
-            onSubmit = { title, due ->
+            onSubmit = { title, description, due ->
                 showEditDialog = false
-                onEditHeader(title, due)
+                onEditHeader(title, description, due)
             },
         )
     }

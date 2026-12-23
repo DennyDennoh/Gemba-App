@@ -64,6 +64,7 @@ data class OneTimeCodeEntity(
 data class TaskEntity(
     @PrimaryKey val id: String,
     val title: String,
+    val description: String? = null,
     val status: String,
     val dueDateMillis: Long,
     val createdBy: String,

@@ -186,16 +186,13 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
                                 expiresAtMillis = s.expiresAtMillis,
                                 preserveViewAs = true,
                             )
-                            repo.syncFromSupabase(s.token)
+                            val syncRes = repo.syncFromSupabase(s.token)
+                            if (syncRes is BackendResult.Error) {
+                                emitMessage("Couldn't refresh: ${syncRes.message}", isError = true)
+                            }
                         }
                         is SupabaseResult.Failure -> {
-                            if (refreshed.isUnauthorized) {
-                                repo.setSessionContext(null, null)
-                                repo.clearCache()
-                                prefs.clearSession()
-                                _authError.value = refreshed.message
-                                _route.value = GembaRoute.SignIn
-                            }
+                            emitMessage("Couldn't refresh session: ${refreshed.message}", isError = true)
                         }
                     }
                 }
@@ -272,15 +269,49 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshData() {
+    fun refreshData(isManual: Boolean = false, minIntervalMillis: Long = 0L) {
         val token = session.value.authToken ?: return
-        if (!isOnline.value || _isRefreshing.value) return
+        if (!isOnline.value) {
+            if (isManual) {
+                emitMessage("You're offline. Showing saved data.", isError = true)
+            }
+            return
+        }
+        if (!isManual && minIntervalMillis > 0L) {
+            val elapsed = System.currentTimeMillis() - repo.lastSyncCompletedAtMillis
+            if (elapsed in 0 until minIntervalMillis) return
+        }
+        if (_isRefreshing.value) return
         viewModelScope.launch {
             _isRefreshing.value = true
-            val res = repo.syncFromSupabase(token)
-            _isRefreshing.value = false
-            if (res is BackendResult.Error) {
-                emitMessage(res.message, isError = true)
+            try {
+                var activeToken = token
+                var res = repo.syncFromSupabase(activeToken)
+                if (res is BackendResult.Error && res.isUnauthorized) {
+                    when (val refreshed = repo.refreshSession(activeToken)) {
+                        is SupabaseResult.Success -> {
+                            val s = refreshed.data
+                            activeToken = s.token
+                            prefs.saveSession(
+                                staffNumber = SupabaseCacheMapper.normalizeKey(s.staffNumber),
+                                staffId = s.staffId,
+                                authToken = s.token,
+                                expiresAtMillis = s.expiresAtMillis,
+                                preserveViewAs = true,
+                            )
+                            res = repo.syncFromSupabase(activeToken)
+                        }
+                        is SupabaseResult.Failure -> {
+                            // Keep user signed in and report the refresh error
+                            res = BackendResult.Error(refreshed.message, isUnauthorized = refreshed.isUnauthorized)
+                        }
+                    }
+                }
+                if (res is BackendResult.Error) {
+                    emitMessage("Couldn't refresh: ${res.message}", isError = true)
+                }
+            } finally {
+                _isRefreshing.value = false
             }
         }
     }
@@ -460,12 +491,13 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Task Actions ---
 
-    fun createTask(title: String, dueDateMillis: Long, onCreated: (String) -> Unit) {
+    fun createTask(title: String, description: String? = null, dueDateMillis: Long, onCreated: (String) -> Unit) {
         val actor = currentUser.value?.staffNumber ?: return
         viewModelScope.launch {
-            when (val res = repo.createTask(actor, title, dueDateMillis, isOnline.value)) {
+            when (val res = repo.createTask(actor, title, dueDateMillis, isOnline.value, description = description)) {
                 is BackendResult.Success -> {
                     res.notice?.let { emitMessage(it) }
+                    res.refreshError?.let { emitMessage(it, isError = true) }
                     onCreated(res.data)
                     _route.value = GembaRoute.TaskDetail(res.data)
                 }
@@ -474,9 +506,11 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun editTaskHeader(taskId: String, title: String, dueDateMillis: Long) {
+    fun editTaskHeader(taskId: String, title: String, description: String? = null, dueDateMillis: Long) {
         val actor = currentUser.value?.staffNumber ?: return
-        viewModelScope.launch { handleResult(repo.editTaskHeader(actor, taskId, title, dueDateMillis, isOnline.value)) }
+        viewModelScope.launch {
+            handleResult(repo.editTaskHeader(actor, taskId, title, dueDateMillis, isOnline.value, newDescription = description))
+        }
     }
 
     fun pickUpTask(taskId: String) {
@@ -490,6 +524,7 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = repo.addComment(actor, taskId, text, isOnline.value)) {
                 is BackendResult.Success -> {
                     res.notice?.let { emitMessage(it) }
+                    res.refreshError?.let { emitMessage(it, isError = true) }
                     onSuccess()
                 }
                 is BackendResult.Error -> emitMessage(res.message, isError = true)
@@ -547,6 +582,7 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = repo.proposeOrAddStaff(actor, staffNumber, name, addDirectly, isOnline.value)) {
                 is BackendResult.Success -> {
                     res.notice?.let { emitMessage(it) }
+                    res.refreshError?.let { emitMessage(it, isError = true) }
                     onDone(true)
                 }
                 is BackendResult.Error -> {
@@ -585,6 +621,7 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = repo.setStaffRoleFlag(targetStaffNumber, roleKind, enabled)) {
                 is BackendResult.Success -> {
                     res.notice?.let { emitMessage(it) }
+                    res.refreshError?.let { emitMessage(it, isError = true) }
                     onDone(true)
                 }
                 is BackendResult.Error -> {
@@ -599,7 +636,8 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openAlert(alert: AlertEntity) {
         viewModelScope.launch {
-            repo.markAlertRead(alert.id)
+            val res = repo.markAlertRead(alert.id)
+            handleResult(res)
             when {
                 alert.taskId != null -> {
                     val user = currentUser.value
@@ -617,7 +655,10 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markAllAlertsRead() {
         val actor = currentUser.value?.staffNumber ?: return
-        viewModelScope.launch { repo.markAllAlertsRead(actor) }
+        viewModelScope.launch {
+            val res = repo.markAllAlertsRead(actor)
+            handleResult(res)
+        }
     }
 
     // --- Offline Queue ---
@@ -632,6 +673,7 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
                 val isErr = msg.contains("Already", ignoreCase = true) || msg.contains("Only ", ignoreCase = true)
                 emitMessage(msg, isError = isErr)
             }
+            refreshData(isManual = false)
         }
     }
 
@@ -756,7 +798,10 @@ class GembaViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleResult(result: BackendResult<*>) {
         when (result) {
-            is BackendResult.Success -> result.notice?.let { emitMessage(it) }
+            is BackendResult.Success -> {
+                result.notice?.let { emitMessage(it) }
+                result.refreshError?.let { emitMessage(it, isError = true) }
+            }
             is BackendResult.Error -> emitMessage(result.message, isError = true)
         }
     }

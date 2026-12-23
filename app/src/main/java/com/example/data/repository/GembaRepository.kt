@@ -67,6 +67,8 @@ class GembaRepository(
     @Volatile private var staffIdByUpper: Map<String, String> = emptyMap()
     @Volatile private var canonicalByUpper: Map<String, String> = emptyMap()
     @Volatile private var pendingPeriodIdByUpper: Map<String, String> = emptyMap()
+    @Volatile var lastSyncCompletedAtMillis: Long = 0L
+        private set
 
     companion object {
         const val OWNER_STAFF_NUMBER = "KGN71590"
@@ -113,6 +115,7 @@ class GembaRepository(
                 is SupabaseResult.Failure -> BackendResult.Error(
                     res.message,
                     isConflict = res.isConflict,
+                    isUnauthorized = res.isUnauthorized,
                 )
                 is SupabaseResult.Success -> {
                     val existingLocalAttachments = dao.getAllTasks()
@@ -125,33 +128,27 @@ class GembaRepository(
                     canonicalByUpper = mapped.canonicalStaffNumberByUpper
                     pendingPeriodIdByUpper = mapped.pendingPeriodIdByUpperNumber
 
-                    val pendingComments = dao.getPendingComments()
-
-                    dao.clearAlerts()
-                    dao.clearTaskHistory()
-                    dao.clearTaskAttachments()
-                    dao.clearSyncedComments()
-                    dao.clearTaskPeople()
-                    dao.clearTasks()
-                    dao.clearUserRoles()
-                    dao.clearStaffProfiles()
-
-                    dao.upsertAllStaff(mapped.staffProfiles)
-                    dao.upsertAllRoles(mapped.userRoles)
-                    dao.upsertAllTasks(mapped.tasks)
-                    dao.upsertAllTaskPeople(mapped.taskPeople)
-                    dao.upsertAllComments(mapped.comments)
-                    if (pendingComments.isNotEmpty()) {
-                        dao.upsertAllComments(pendingComments)
-                    }
-                    dao.upsertAllAttachments(mapped.attachments)
-                    dao.upsertAllHistory(mapped.history)
-                    dao.upsertAllAlerts(mapped.alerts)
+                    dao.replaceCacheSnapshot(
+                        staffProfiles = mapped.staffProfiles,
+                        userRoles = mapped.userRoles,
+                        tasks = mapped.tasks,
+                        taskPeople = mapped.taskPeople,
+                        comments = mapped.comments,
+                        attachments = mapped.attachments,
+                        history = mapped.history,
+                        alerts = mapped.alerts,
+                    )
+                    lastSyncCompletedAtMillis = System.currentTimeMillis()
 
                     BackendResult.Success(Unit)
                 }
             }
         }
+    }
+
+    private suspend fun syncAfterWrite(token: String): String? = when (val res = syncFromSupabase(token)) {
+        is BackendResult.Success -> null
+        is BackendResult.Error -> "Saved, but refresh failed: ${res.message}"
     }
 
     // --- Reactive Observations (from Room offline cache) ---
@@ -248,6 +245,7 @@ class GembaRepository(
         return TaskSummary(
             id = task.id,
             title = task.title,
+            description = task.description,
             status = status,
             dueDateMillis = task.dueDateMillis,
             createdBy = task.createdBy,
@@ -459,10 +457,11 @@ class GembaRepository(
                 BackendResult.Error(res.message, duplicateStaffNumber = dup)
             }
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
+                val syncErr = syncAfterWrite(token)
                 BackendResult.Success(
                     cleanKey,
                     notice = if (addDirectly) "$name added to active staff." else "Proposal submitted for supervisor approval.",
+                    refreshError = syncErr,
                 )
             }
         }
@@ -500,8 +499,12 @@ class GembaRepository(
         return when (val res = supabase.reviewStaffProposal(token, periodId, approve)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = if (approve) "Staff proposal approved." else "Staff proposal declined.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(
+                    Unit,
+                    notice = if (approve) "Staff proposal approved." else "Staff proposal declined.",
+                    refreshError = syncErr,
+                )
             }
         }
     }
@@ -530,8 +533,8 @@ class GembaRepository(
         return when (val res = supabase.removeStaff(token, staffId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Staff removed. Access cut immediately.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Staff removed. Access cut immediately.", refreshError = syncErr)
             }
         }
     }
@@ -553,8 +556,8 @@ class GembaRepository(
         return when (val res = supabase.setStaffRole(token, staffId, roleParam, enabled)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Roles updated.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Roles updated.", refreshError = syncErr)
             }
         }
     }
@@ -566,23 +569,29 @@ class GembaRepository(
         title: String,
         dueDateMillis: Long,
         isOnline: Boolean,
+        description: String? = null,
         existingTaskId: String? = null,
     ): BackendResult<String> {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return BackendResult.Error("Enter a task title.")
+        val cleanDescription = description?.trim()?.takeIf { it.isNotEmpty() }
         val endDue = EatDateTime.endOfDayEat(dueDateMillis)
         val localTempId = existingTaskId ?: "pending-${UUID.randomUUID()}"
 
         if (!isOnline) {
             val now = System.currentTimeMillis()
+            val payload = mutableMapOf<String, Any>(
+                "taskId" to localTempId,
+                "title" to cleanTitle,
+                "dueDateMillis" to endDue,
+            )
+            if (cleanDescription != null) payload["description"] = cleanDescription
             dao.enqueueAction(
                 OfflineActionEntity(
                     actionType = "CREATE_TASK",
                     actorStaffNumber = actorStaffNumber,
                     taskId = localTempId,
-                    payloadJson = mapAdapter.toJson(
-                        mapOf("taskId" to localTempId, "title" to cleanTitle, "dueDateMillis" to endDue)
-                    ),
+                    payloadJson = mapAdapter.toJson(payload),
                     createdAtMillis = now,
                 )
             )
@@ -590,6 +599,7 @@ class GembaRepository(
                 TaskEntity(
                     id = localTempId,
                     title = cleanTitle,
+                    description = cleanDescription,
                     status = TaskStatus.OPEN.name,
                     dueDateMillis = endDue,
                     createdBy = actorStaffNumber,
@@ -604,12 +614,12 @@ class GembaRepository(
         val creatorId = activeStaffId ?: resolveStaffId(actorStaffNumber, token)
             ?: return BackendResult.Error("Could not resolve your staff profile.")
 
-        return when (val res = supabase.createTask(token, cleanTitle, endDue, creatorId)) {
+        return when (val res = supabase.createTask(token, cleanTitle, cleanDescription, endDue, creatorId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message)
             is SupabaseResult.Success -> {
                 if (localTempId.startsWith("pending-")) dao.deleteTaskById(localTempId)
-                syncFromSupabase(token)
-                BackendResult.Success(res.data)
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(res.data, refreshError = syncErr)
             }
         }
     }
@@ -620,9 +630,11 @@ class GembaRepository(
         newTitle: String,
         newDueDateMillis: Long,
         isOnline: Boolean,
+        newDescription: String? = null,
     ): BackendResult<Unit> {
         val cleanTitle = newTitle.trim()
         if (cleanTitle.isEmpty()) return BackendResult.Error("Title cannot be empty.")
+        val cleanDescription = newDescription?.trim() ?: ""
         val endDue = EatDateTime.endOfDayEat(newDueDateMillis)
 
         if (!isOnline) {
@@ -631,7 +643,13 @@ class GembaRepository(
                     actionType = "EDIT_HEADER",
                     actorStaffNumber = actorStaffNumber,
                     taskId = taskId,
-                    payloadJson = mapAdapter.toJson(mapOf("title" to cleanTitle, "dueDateMillis" to endDue)),
+                    payloadJson = mapAdapter.toJson(
+                        mapOf(
+                            "title" to cleanTitle,
+                            "description" to cleanDescription,
+                            "dueDateMillis" to endDue,
+                        )
+                    ),
                     createdAtMillis = System.currentTimeMillis(),
                 )
             )
@@ -639,11 +657,11 @@ class GembaRepository(
         }
 
         val token = activeAuthToken ?: return BackendResult.Error("Sign in again.")
-        return when (val res = supabase.editTaskHeader(token, taskId, cleanTitle, endDue)) {
+        return when (val res = supabase.editTaskHeader(token, taskId, cleanTitle, cleanDescription, endDue)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Task updated.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Task updated.", refreshError = syncErr)
             }
         }
     }
@@ -666,8 +684,8 @@ class GembaRepository(
         return when (val res = supabase.pickUpTask(token, taskId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "You are now working on this task.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "You are now working on this task.", refreshError = syncErr)
             }
         }
     }
@@ -717,8 +735,8 @@ class GembaRepository(
             is SupabaseResult.Failure -> BackendResult.Error(res.message)
             is SupabaseResult.Success -> {
                 if (tempId.startsWith("pending-")) dao.deleteCommentById(tempId)
-                syncFromSupabase(token)
-                BackendResult.Success(res.data)
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(res.data, refreshError = syncErr)
             }
         }
     }
@@ -775,8 +793,8 @@ class GembaRepository(
             uploadedAtMillis = System.currentTimeMillis(),
         )
         dao.insertAttachment(att)
-        syncFromSupabase(token)
-        return BackendResult.Success(att, notice = "${copied.fileName} uploaded.")
+        val syncErr = syncAfterWrite(token)
+        return BackendResult.Success(att, notice = "${copied.fileName} uploaded.", refreshError = syncErr)
     }
 
     /** Downloads a remote `supabase://...` attachment into app cache for viewing/exporting. */
@@ -827,8 +845,8 @@ class GembaRepository(
         return when (val res = supabase.suspendTask(token, taskId, clean)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Task suspended.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Task suspended.", refreshError = syncErr)
             }
         }
     }
@@ -861,13 +879,13 @@ class GembaRepository(
         return when (val res = supabase.assignTask(token, taskId, staffId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
+                val syncErr = syncAfterWrite(token)
                 val note = if (cleanList.size > 1) {
                     "Assigned to ${cleanList.first()} (live server supports 1 active assignee per task)."
                 } else {
                     "Task assigned."
                 }
-                BackendResult.Success(Unit, notice = note)
+                BackendResult.Success(Unit, notice = note, refreshError = syncErr)
             }
         }
     }
@@ -897,8 +915,8 @@ class GembaRepository(
         return when (val res = supabase.markTaskComplete(token, taskId, wo)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Marked complete (WO: $wo).")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Marked complete (WO: $wo).", refreshError = syncErr)
             }
         }
     }
@@ -921,8 +939,8 @@ class GembaRepository(
         return when (val res = supabase.acceptTask(token, taskId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Task accepted.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Task accepted.", refreshError = syncErr)
             }
         }
     }
@@ -945,8 +963,8 @@ class GembaRepository(
         return when (val res = supabase.resolveTask(token, taskId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Task resolved.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Task resolved.", refreshError = syncErr)
             }
         }
     }
@@ -995,8 +1013,8 @@ class GembaRepository(
                 "Modified (due ${EatDateTime.formatDate(endDue)}): $note",
             )
         }
-        syncFromSupabase(token)
-        return BackendResult.Success(Unit, notice = "Task modified and returned to Open.")
+        val syncErr = syncAfterWrite(token)
+        return BackendResult.Success(Unit, notice = "Task modified and returned to Open.", refreshError = syncErr)
     }
 
     suspend fun reopenTask(actorStaffNumber: String, taskId: String, isOnline: Boolean): BackendResult<Unit> {
@@ -1017,24 +1035,30 @@ class GembaRepository(
         return when (val res = supabase.reopenTask(token, taskId)) {
             is SupabaseResult.Failure -> BackendResult.Error(res.message, isConflict = res.isConflict)
             is SupabaseResult.Success -> {
-                syncFromSupabase(token)
-                BackendResult.Success(Unit, notice = "Task reopened.")
+                val syncErr = syncAfterWrite(token)
+                BackendResult.Success(Unit, notice = "Task reopened.", refreshError = syncErr)
             }
         }
     }
 
     // --- Alerts ---
 
-    suspend fun markAlertRead(alertId: String) {
+    suspend fun markAlertRead(alertId: String): BackendResult<Unit> {
         dao.markAlertRead(alertId)
-        val token = activeAuthToken ?: return
-        supabase.markAlertRead(token, alertId)
+        val token = activeAuthToken ?: return BackendResult.Success(Unit)
+        return when (val res = supabase.markAlertRead(token, alertId)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isUnauthorized = res.isUnauthorized)
+            is SupabaseResult.Success -> BackendResult.Success(Unit, refreshError = syncAfterWrite(token))
+        }
     }
 
-    suspend fun markAllAlertsRead(staffNumber: String) {
+    suspend fun markAllAlertsRead(staffNumber: String): BackendResult<Unit> {
         dao.markAllAlertsRead(staffNumber)
-        val token = activeAuthToken ?: return
-        supabase.markAllAlertsRead(token)
+        val token = activeAuthToken ?: return BackendResult.Success(Unit)
+        return when (val res = supabase.markAllAlertsRead(token)) {
+            is SupabaseResult.Failure -> BackendResult.Error(res.message, isUnauthorized = res.isUnauthorized)
+            is SupabaseResult.Success -> BackendResult.Success(Unit, refreshError = syncAfterWrite(token))
+        }
     }
 
     // --- Offline Queue Sync (FIFO replay to Supabase) ---
@@ -1054,6 +1078,7 @@ class GembaRepository(
                     payload["title"] as? String ?: "",
                     (payload["dueDateMillis"] as? Number)?.toLong() ?: System.currentTimeMillis(),
                     isOnline = true,
+                    description = payload["description"] as? String,
                     existingTaskId = payload["taskId"] as? String ?: item.taskId,
                 )
                 "EDIT_HEADER" -> editTaskHeader(
@@ -1062,6 +1087,7 @@ class GembaRepository(
                     payload["title"] as? String ?: "",
                     (payload["dueDateMillis"] as? Number)?.toLong() ?: System.currentTimeMillis(),
                     isOnline = true,
+                    newDescription = payload["description"] as? String,
                 )
                 "PICK_UP" -> pickUpTask(item.actorStaffNumber, item.taskId ?: "", isOnline = true)
                 "COMMENT" -> addComment(

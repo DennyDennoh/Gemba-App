@@ -1,5 +1,14 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import {
+  BellIcon,
+  DashboardIcon,
+  GroupIcon,
+  LogoutIcon,
+  MenuIcon,
+  RefreshIcon,
+  ShieldUserIcon,
+} from "./components/Icons";
 import { PinPad } from "./components/PinPad";
 import {
   AlertsTabView,
@@ -12,28 +21,36 @@ import {
   setPinWithCode,
   signInWithPin,
 } from "./lib/authApi";
-import { formatEatDateTime } from "./lib/dateEat";
 import { fetchWorkspaceData, type GembaWorkspaceData } from "./lib/gembaApi";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
 
 type WorkspaceTab = "board" | "alerts" | "staff" | "roles";
 
+function highestRoleLabel(roles: string[]): string {
+  if (roles.includes("owner")) return "Owner";
+  if (roles.includes("assistant_manager")) return "Asst. Manager";
+  if (roles.includes("supervisor")) return "Supervisor";
+  return "Staff";
+}
+
 function BrandHeader({ subtitle }: { subtitle: string }) {
   return (
     <header className="brand-header">
       <div className="brand-logo-row">
-        <img
-          src="./kengen-logo.png"
-          alt="KenGen logo"
-          width={120}
-          height={120}
-          className="brand-logo"
-        />
+        <div className="brand-logo-frame">
+          <img
+            src="./kengen-logo.png"
+            alt="KenGen logo"
+            width={96}
+            height={96}
+            className="brand-logo"
+          />
+        </div>
         <img
           src="./gemba-icon.png"
           alt="Gemba app icon"
-          width={88}
-          height={88}
+          width={82}
+          height={82}
           className="gemba-app-icon"
         />
       </div>
@@ -85,14 +102,16 @@ function SignInScreen({ onSignedIn }: { onSignedIn: (session: AuthSession) => vo
 
         {!isSupabaseConfigured && (
           <div className="banner" role="alert">
-            Backend not connected yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable
-            sign-in.
+            <span>
+              Backend not connected yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable
+              sign-in.
+            </span>
           </div>
         )}
 
         {errorMsg && (
           <div className="banner" role="alert">
-            {errorMsg}
+            <span>{errorMsg}</span>
           </div>
         )}
 
@@ -177,7 +196,7 @@ function ActivatePinScreen({ onSignedIn }: { onSignedIn: (session: AuthSession) 
 
         {errorMsg && (
           <div className="banner" role="alert">
-            {errorMsg}
+            <span>{errorMsg}</span>
           </div>
         )}
 
@@ -262,7 +281,7 @@ function HomeScreen({
   onSignOut: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("board");
-  const [nowText, setNowText] = useState(() => formatEatDateTime(new Date()));
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [data, setData] = useState<GembaWorkspaceData | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
@@ -279,149 +298,217 @@ function HomeScreen({
 
   useEffect(() => {
     void loadData();
-    const id = window.setInterval(() => setNowText(formatEatDateTime(new Date())), 30_000);
-    return () => window.clearInterval(id);
   }, [loadData]);
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setDrawerOpen(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
   const unreadAlerts = data ? data.alerts.filter((a) => !a.read_at).length : 0;
+  const roleBadge = highestRoleLabel(session.roles);
+
+  function goToTab(tab: WorkspaceTab) {
+    setActiveTab(tab);
+    setDrawerOpen(false);
+  }
 
   return (
-    <main className="home-shell">
+    <div className="app-shell">
       <header className="top-bar">
-        <div className="top-brand">
-          <img
-            src="./gemba-icon.png"
-            alt="Gemba app icon"
-            width={40}
-            height={40}
-            className="top-gemba-icon"
-          />
-          <img
-            src="./kengen-logo.png"
-            alt="KenGen logo"
-            width={44}
-            height={44}
-            className="top-logo"
-          />
-          <h1 className="top-title">Gemba</h1>
-        </div>
-        <div className="action-inline-sm">
-          <button type="button" className="btn-secondary top-signout" onClick={() => void loadData()}>
-            Refresh
-          </button>
-          <button type="button" className="btn-secondary top-signout" onClick={onSignOut}>
-            Sign out
-          </button>
+        <div className="top-bar-inner">
+          <div className="top-bar-left">
+            <button
+              type="button"
+              className="top-icon-btn"
+              aria-label="Open navigation menu"
+              onClick={() => setDrawerOpen(true)}
+            >
+              <MenuIcon size={24} />
+            </button>
+
+            <button
+              type="button"
+              className="top-brand-btn"
+              onClick={() => goToTab("board")}
+              aria-label="Gemba board"
+            >
+              <span className="kengen-tile">
+                <img src="./kengen-logo.png" alt="KenGen logo" />
+              </span>
+              <span className="top-title-stack">
+                <span className="top-title">Gemba</span>
+                <span className="top-subtitle">
+                  {session.staff.full_name} • {roleBadge}
+                </span>
+              </span>
+            </button>
+          </div>
+
+          <div className="top-bar-actions">
+            <button
+              type="button"
+              className="top-icon-btn"
+              aria-label="Refresh workspace"
+              onClick={() => void loadData()}
+            >
+              <RefreshIcon size={20} />
+            </button>
+            <button
+              type="button"
+              className="top-icon-btn"
+              aria-label={unreadAlerts > 0 ? `Alerts, ${unreadAlerts} unread` : "Alerts"}
+              onClick={() => goToTab("alerts")}
+            >
+              <BellIcon size={22} />
+              {unreadAlerts > 0 && (
+                <span className="bell-badge" aria-hidden="true">
+                  {unreadAlerts > 99 ? "99+" : unreadAlerts}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
-      <section className="card">
-        <div className="section-head">
-          <div>
-            <h2 className="card-heading">{session.staff.full_name}</h2>
-            <div className="meta-row">
-              <span>
-                Staff No: <strong className="meta-strong">{session.staff.staff_number}</strong> •{" "}
-                Nairobi Time: <strong className="meta-strong">{nowText}</strong>
-              </span>
+      {drawerOpen && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => setDrawerOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
+          <aside className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-header">
+              <div className="drawer-brand-row">
+                <span className="kengen-tile kengen-tile--lg">
+                  <img src="./kengen-logo.png" alt="KenGen logo" />
+                </span>
+                <span className="drawer-brand-title">Gemba</span>
+              </div>
+              <div className="drawer-user-name">{session.staff.full_name}</div>
+              <div className="drawer-staff-no">{session.staff.staff_number}</div>
+              <span className="drawer-role-pill">{roleBadge}</span>
             </div>
-          </div>
-          <div className="role-list" aria-label="Assigned roles">
-            {(session.roles.length > 0 ? session.roles : ["staff"]).map((role) => (
-              <span key={role} className="role-chip">
-                {role.replace("_", " ")}
-              </span>
-            ))}
-          </div>
-        </div>
-      </section>
 
-      <nav className="tab-bar" aria-label="Workspace navigation">
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === "board" ? "tab-btn--active" : ""}`}
-          onClick={() => setActiveTab("board")}
-        >
-          Board
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === "alerts" ? "tab-btn--active" : ""}`}
-          onClick={() => setActiveTab("alerts")}
-        >
-          Alerts{unreadAlerts > 0 ? ` (${unreadAlerts})` : ""}
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === "staff" ? "tab-btn--active" : ""}`}
-          onClick={() => setActiveTab("staff")}
-        >
-          Staff
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === "roles" ? "tab-btn--active" : ""}`}
-          onClick={() => setActiveTab("roles")}
-        >
-          Roles
-        </button>
-      </nav>
+            <nav className="drawer-nav" aria-label="Workspace navigation">
+              <button
+                type="button"
+                className={`drawer-item ${activeTab === "board" ? "drawer-item--active" : ""}`}
+                onClick={() => goToTab("board")}
+              >
+                <DashboardIcon size={22} />
+                <span>Board</span>
+              </button>
+              <button
+                type="button"
+                className={`drawer-item ${activeTab === "alerts" ? "drawer-item--active" : ""}`}
+                onClick={() => goToTab("alerts")}
+              >
+                <BellIcon size={22} />
+                <span>{unreadAlerts > 0 ? `Alerts (${unreadAlerts})` : "Alerts"}</span>
+              </button>
+              <button
+                type="button"
+                className={`drawer-item ${activeTab === "staff" ? "drawer-item--active" : ""}`}
+                onClick={() => goToTab("staff")}
+              >
+                <GroupIcon size={22} />
+                <span>Staff list</span>
+              </button>
+              <button
+                type="button"
+                className={`drawer-item ${activeTab === "roles" ? "drawer-item--active" : ""}`}
+                onClick={() => goToTab("roles")}
+              >
+                <ShieldUserIcon size={22} />
+                <span>Roles</span>
+              </button>
+            </nav>
 
-      {notice && (
-        <div className={`banner ${notice.isError ? "" : "banner-ok"}`} role="status">
-          <span>{notice.text}</span>
-          <button
-            type="button"
-            className="banner-dismiss"
-            onClick={() => setNotice(null)}
-            aria-label="Dismiss message"
-          >
-            Dismiss
-          </button>
+            <div className="drawer-footer">
+              <button
+                type="button"
+                className="drawer-item drawer-item--danger"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onSignOut();
+                }}
+              >
+                <LogoutIcon size={22} />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </aside>
         </div>
       )}
 
-      {loading && !data ? (
-        <section className="card">
-          <p className="empty-text">Loading workspace from Supabase...</p>
-        </section>
-      ) : data ? (
-        <>
-          {activeTab === "board" && (
-            <BoardTabView
-              session={session}
-              data={data}
-              onRefresh={loadData}
-              onNotice={(text, isError = false) => setNotice({ text, isError })}
-            />
-          )}
-          {activeTab === "alerts" && (
-            <AlertsTabView
-              session={session}
-              data={data}
-              onRefresh={loadData}
-              onNotice={(text, isError = false) => setNotice({ text, isError })}
-            />
-          )}
-          {activeTab === "staff" && (
-            <StaffTabView
-              session={session}
-              data={data}
-              onRefresh={loadData}
-              onNotice={(text, isError = false) => setNotice({ text, isError })}
-            />
-          )}
-          {activeTab === "roles" && (
-            <RolesTabView
-              session={session}
-              data={data}
-              onRefresh={loadData}
-              onNotice={(text, isError = false) => setNotice({ text, isError })}
-            />
-          )}
-        </>
-      ) : null}
-    </main>
+      <main className="main-content">
+        {notice && (
+          <div className="notice-wrap">
+            <div className={`banner ${notice.isError ? "" : "banner-ok"}`} role="status">
+              <span>{notice.text}</span>
+              <button
+                type="button"
+                className="banner-dismiss"
+                onClick={() => setNotice(null)}
+                aria-label="Dismiss message"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loading && !data ? (
+          <div className="page-wrap">
+            <section className="card">
+              <p className="empty-text">Loading workspace from Supabase...</p>
+            </section>
+          </div>
+        ) : data ? (
+          <>
+            {activeTab === "board" && (
+              <BoardTabView
+                session={session}
+                data={data}
+                onRefresh={loadData}
+                onNotice={(text, isError = false) => setNotice({ text, isError })}
+              />
+            )}
+            {activeTab === "alerts" && (
+              <AlertsTabView
+                session={session}
+                data={data}
+                onRefresh={loadData}
+                onNotice={(text, isError = false) => setNotice({ text, isError })}
+              />
+            )}
+            {activeTab === "staff" && (
+              <StaffTabView
+                session={session}
+                data={data}
+                onRefresh={loadData}
+                onNotice={(text, isError = false) => setNotice({ text, isError })}
+              />
+            )}
+            {activeTab === "roles" && (
+              <RolesTabView
+                session={session}
+                data={data}
+                onRefresh={loadData}
+                onNotice={(text, isError = false) => setNotice({ text, isError })}
+              />
+            )}
+          </>
+        ) : null}
+      </main>
+    </div>
   );
 }
 

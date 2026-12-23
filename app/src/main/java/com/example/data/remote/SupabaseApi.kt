@@ -75,6 +75,7 @@ data class RemoteUserRoleRow(
 data class RemoteTaskRow(
     val id: String,
     val title: String,
+    val description: String? = null,
     val dueDateMillis: Long,
     val status: String,
     val createdBy: String,
@@ -303,7 +304,7 @@ class SupabaseApi {
             ?: return@withContext firstError!!
         val rolesArr = unwrapOrNull(getArray(token, "user_roles?select=staff_id,role"), ::capture)
             ?: return@withContext firstError!!
-        val tasksArr = unwrapOrNull(getArray(token, "tasks?select=id,title,due_date,status,created_by,created_at&order=created_at.desc&limit=500"), ::capture)
+        val tasksArr = unwrapOrNull(getArray(token, "tasks?select=id,title,description,due_date,status,created_by,created_at&order=created_at.desc&limit=500"), ::capture)
             ?: return@withContext firstError!!
         val assignArr = unwrapOrNull(getArray(token, "task_assignments?select=task_id,staff_id,assigned_by,assigned_at,active"), ::capture)
             ?: return@withContext firstError!!
@@ -352,6 +353,7 @@ class SupabaseApi {
                     RemoteTaskRow(
                         id = o.optString("id"),
                         title = o.optString("title"),
+                        description = o.optNullableString("description"),
                         dueDateMillis = parsePgDateMillis(o.optString("due_date")) ?: System.currentTimeMillis(),
                         status = o.optString("status"),
                         createdBy = o.optString("created_by"),
@@ -436,6 +438,7 @@ class SupabaseApi {
     suspend fun createTask(
         token: String,
         title: String,
+        description: String? = null,
         dueDateMillis: Long,
         createdByStaffId: String,
     ): SupabaseResult<String> = postRowReturnId(
@@ -443,6 +446,7 @@ class SupabaseApi {
         table = "tasks",
         body = JSONObject()
             .put("title", title.trim())
+            .put("description", description?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("due_date", formatPgDate(dueDateMillis))
             .put("status", "open")
             .put("created_by", createdByStaffId),
@@ -633,14 +637,21 @@ class SupabaseApi {
     suspend fun resolveTask(token: String, taskId: String): SupabaseResult<Unit> =
         postRpcUnit(token, "resolve_task", JSONObject().put("p_task_id", taskId))
 
-    suspend fun editTaskHeader(token: String, taskId: String, title: String, dueDateMillis: Long): SupabaseResult<Unit> =
+    suspend fun editTaskHeader(
+        token: String,
+        taskId: String,
+        title: String,
+        description: String? = null,
+        dueDateMillis: Long,
+    ): SupabaseResult<Unit> =
         postRpcUnit(
             token,
             "edit_task_header",
             JSONObject()
                 .put("p_task_id", taskId)
                 .put("p_title", title.trim())
-                .put("p_due_date", formatPgDate(dueDateMillis)),
+                .put("p_due_date", formatPgDate(dueDateMillis))
+                .put("p_description", description?.trim() ?: ""),
         )
 
     suspend fun reopenTask(token: String, taskId: String): SupabaseResult<Unit> =
@@ -766,7 +777,7 @@ class SupabaseApi {
         val pgCode = json?.optString("code")?.takeIf { it.isNotBlank() }
         val displayMsg = when {
             pgCode == "PGRST202" || (serverMsg?.contains("Could not find the function", ignoreCase = true) == true) ->
-                "This action needs the optional SQL migration (supabase/safe_migration_gemba_sync.sql) run in Supabase."
+                "This action needs the latest safe SQL migration run in Supabase (safe_migration_gemba_sync.sql / safe_migration_task_description.sql)."
             code == 401 -> "Your session expired. Sign in again."
             !serverMsg.isNullOrBlank() -> serverMsg
             else -> fallback

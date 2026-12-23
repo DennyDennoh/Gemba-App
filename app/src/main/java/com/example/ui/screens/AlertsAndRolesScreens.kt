@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AdminPanelSettings
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +45,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,21 +66,25 @@ import com.example.data.model.StaffStatus
 import com.example.data.model.StaffWithRole
 import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.GembaTopBar
+import com.example.ui.components.RefreshIconButton
 import com.example.ui.components.ViewAsBanner
 import com.example.ui.theme.KenGenSteel
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SafetyAmber
 import com.example.ui.theme.SafetyCrimson
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlertsInboxScreen(
     currentUser: StaffWithRole,
     effectiveRole: EffectiveRole,
     alerts: List<AlertEntity>,
     unreadAlerts: Int,
+    isRefreshing: Boolean,
     onBack: () -> Unit,
     onHomeClick: () -> Unit,
     onMenuClick: () -> Unit,
+    onRefresh: () -> Unit,
     onViewAsClick: () -> Unit,
     onAlertClick: (AlertEntity) -> Unit,
     onMarkAllRead: () -> Unit,
@@ -96,6 +104,12 @@ fun AlertsInboxScreen(
                 onMenuClick = onMenuClick,
                 onAlertsClick = {},
                 actions = {
+                    RefreshIconButton(
+                        isRefreshing = isRefreshing,
+                        onClick = onRefresh,
+                        testTag = "alerts_refresh_button",
+                        contentDescription = "Refresh alerts",
+                    )
                     if (unreadAlerts > 0) {
                         IconButton(onClick = onMarkAllRead, modifier = Modifier.testTag("mark_all_alerts_read")) {
                             Icon(Icons.Default.DoneAll, contentDescription = "Mark all read")
@@ -109,28 +123,36 @@ fun AlertsInboxScreen(
             if (currentUser.isOwner) {
                 ViewAsBanner(effectiveRole = effectiveRole, onSwitchClick = onViewAsClick)
             }
-            if (alerts.isEmpty()) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(32.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Icon(
-                        Icons.Default.NotificationsNone,
-                        contentDescription = null,
-                        modifier = Modifier.size(64.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text("All caught up", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        "In-app alerts for comments, suspensions, completions, approvals, and staff proposals appear here.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                if (alerts.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(32.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Icon(
+                            Icons.Default.NotificationsNone,
+                            contentDescription = null,
+                            modifier = Modifier.size(64.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text("All caught up", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "In-app alerts for comments, suspensions, completions, approvals, and staff proposals appear here.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
                     LazyColumn(
                         modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
                         contentPadding = PaddingValues(16.dp),

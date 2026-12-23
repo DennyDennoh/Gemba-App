@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +41,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +62,7 @@ import com.example.data.model.StaffWithRole
 import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.GembaTopBar
 import com.example.ui.components.OfflineBanner
+import com.example.ui.components.RefreshIconButton
 import com.example.ui.components.RolePill
 import com.example.ui.components.StaffStatusChip
 import com.example.ui.components.ViewAsBanner
@@ -71,7 +74,7 @@ import com.example.ui.theme.SafetyCrimson
 import com.example.ui.theme.SafetyCrimsonOnSoft
 import com.example.ui.theme.SafetyCrimsonSoft
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun StaffListScreen(
     currentUser: StaffWithRole,
@@ -81,11 +84,13 @@ fun StaffListScreen(
     unreadAlerts: Int,
     isOnline: Boolean,
     isSyncing: Boolean,
+    isRefreshing: Boolean,
     pendingQueueCount: Int,
     onBack: () -> Unit,
     onHomeClick: () -> Unit,
     onMenuClick: () -> Unit,
     onAlertsClick: () -> Unit,
+    onRefresh: () -> Unit,
     onViewAsClick: () -> Unit,
     onSyncQueue: () -> Unit,
     onProposeOrAddStaff: (staffNumber: String, name: String, addDirectly: Boolean, onDone: (Boolean) -> Unit) -> Unit,
@@ -126,6 +131,14 @@ fun StaffListScreen(
                 onHomeClick = onHomeClick,
                 onMenuClick = onMenuClick,
                 onAlertsClick = onAlertsClick,
+                actions = {
+                    RefreshIconButton(
+                        isRefreshing = isRefreshing,
+                        onClick = onRefresh,
+                        testTag = "staff_refresh_button",
+                        contentDescription = "Refresh staff list",
+                    )
+                },
             )
         },
         floatingActionButton = {
@@ -167,7 +180,12 @@ fun StaffListScreen(
                 )
             }
 
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
                 LazyColumn(
                     modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp),

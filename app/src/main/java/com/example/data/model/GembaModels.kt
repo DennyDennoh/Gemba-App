@@ -138,6 +138,7 @@ data class StaffWithRole(
 data class TaskSummary(
     val id: String,
     val title: String,
+    val description: String? = null,
     val status: TaskStatus,
     val dueDateMillis: Long,
     val createdBy: String,
@@ -183,10 +184,16 @@ data class IssuedCodeResult(
 )
 
 sealed interface BackendResult<out T> {
-    data class Success<T>(val data: T, val queuedOffline: Boolean = false, val notice: String? = null) : BackendResult<T>
+    data class Success<T>(
+        val data: T,
+        val queuedOffline: Boolean = false,
+        val notice: String? = null,
+        val refreshError: String? = null,
+    ) : BackendResult<T>
     data class Error(
         val message: String,
         val duplicateStaffNumber: String? = null,
         val isConflict: Boolean = false,
+        val isUnauthorized: Boolean = false,
     ) : BackendResult<Nothing>
 }

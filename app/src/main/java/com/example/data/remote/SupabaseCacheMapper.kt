@@ -172,6 +172,7 @@ object SupabaseCacheMapper {
             TaskEntity(
                 id = t.id,
                 title = t.title,
+                description = t.description,
                 status = status.name,
                 dueDateMillis = t.dueDateMillis,
                 createdBy = idToUpper[t.createdBy] ?: t.createdBy,
@@ -348,6 +349,16 @@ object SupabaseCacheMapper {
                 "Title changed to \"${newObj?.optString("title").orEmpty()}\"",
                 null,
             )
+            "description_changed" -> {
+                val updated = newObj?.takeUnless { it.isNull("description") }
+                    ?.optString("description")
+                    ?.takeIf { it.isNotBlank() && it != "null" }
+                Triple(
+                    HistoryEventType.MODIFIED,
+                    if (updated != null) "Description updated" else "Description cleared",
+                    null,
+                )
+            }
             "due_date_changed" -> Triple(
                 HistoryEventType.DUE_DATE_EDITED,
                 "Due date changed from ${oldObj?.optString("due_date").orEmpty()} to ${newObj?.optString("due_date").orEmpty()}",

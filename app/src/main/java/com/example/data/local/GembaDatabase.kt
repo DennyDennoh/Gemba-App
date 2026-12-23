@@ -19,7 +19,7 @@ import androidx.room.RoomDatabase
         AlertEntity::class,
         OfflineActionEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class GembaDatabase : RoomDatabase() {

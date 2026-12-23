@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PendingActions
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.Visibility
@@ -41,6 +42,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -210,6 +212,33 @@ fun GembaTopBar(
                 .height(3.dp)
                 .background(SafetyAmber),
         )
+    }
+}
+
+@Composable
+fun RefreshIconButton(
+    isRefreshing: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    contentDescription: String = "Refresh",
+) {
+    IconButton(
+        onClick = onClick,
+        enabled = !isRefreshing,
+        modifier = Modifier.testTag(testTag),
+    ) {
+        if (isRefreshing) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = Color.White,
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = contentDescription,
+            )
+        }
     }
 }
 

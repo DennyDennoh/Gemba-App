@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -234,4 +235,39 @@ interface GembaDao {
 
     @Query("DELETE FROM tasks WHERE id = :id")
     suspend fun deleteTaskById(id: String)
+
+    @Transaction
+    suspend fun replaceCacheSnapshot(
+        staffProfiles: List<StaffProfileEntity>,
+        userRoles: List<UserRoleEntity>,
+        tasks: List<TaskEntity>,
+        taskPeople: List<TaskPersonEntity>,
+        comments: List<TaskCommentEntity>,
+        attachments: List<TaskAttachmentEntity>,
+        history: List<TaskHistoryEntity>,
+        alerts: List<AlertEntity>,
+    ) {
+        val pendingComments = getPendingComments()
+
+        clearAlerts()
+        clearTaskHistory()
+        clearTaskAttachments()
+        clearSyncedComments()
+        clearTaskPeople()
+        clearTasks()
+        clearUserRoles()
+        clearStaffProfiles()
+
+        upsertAllStaff(staffProfiles)
+        upsertAllRoles(userRoles)
+        upsertAllTasks(tasks)
+        upsertAllTaskPeople(taskPeople)
+        upsertAllComments(comments)
+        if (pendingComments.isNotEmpty()) {
+            upsertAllComments(pendingComments)
+        }
+        upsertAllAttachments(attachments)
+        upsertAllHistory(history)
+        upsertAllAlerts(alerts)
+    }
 }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AssignmentInd
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -49,6 +51,7 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +81,7 @@ import com.example.ui.components.GembaTopBar
 import com.example.ui.components.OfflineBanner
 import com.example.ui.components.OverdueBadge
 import com.example.ui.components.QueuedBadge
+import com.example.ui.components.RefreshIconButton
 import com.example.ui.components.StatusChip
 import com.example.ui.components.ViewAsBanner
 import com.example.ui.theme.KenGenSteel
@@ -88,6 +92,7 @@ import com.example.ui.theme.SafetyCrimsonOnSoft
 import com.example.ui.theme.SafetyCrimsonSoft
 import com.example.ui.theme.SignInBannerTopDark
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TaskBoardScreen(
     currentUser: StaffWithRole,
@@ -98,9 +103,11 @@ fun TaskBoardScreen(
     unreadAlerts: Int,
     isOnline: Boolean,
     isSyncing: Boolean,
+    isRefreshing: Boolean,
     activeQueue: List<OfflineActionEntity>,
     onMenuClick: () -> Unit,
     onAlertsClick: () -> Unit,
+    onRefresh: () -> Unit,
     onExportClick: () -> Unit,
     onViewAsClick: () -> Unit,
     onSyncQueue: () -> Unit,
@@ -157,6 +164,12 @@ fun TaskBoardScreen(
                 onMenuClick = onMenuClick,
                 onAlertsClick = onAlertsClick,
                 actions = {
+                    RefreshIconButton(
+                        isRefreshing = isRefreshing,
+                        onClick = onRefresh,
+                        testTag = "board_refresh_button",
+                        contentDescription = "Refresh tasks",
+                    )
                     IconButton(
                         onClick = onExportClick,
                         modifier = Modifier.testTag("board_export_button"),
@@ -367,8 +380,10 @@ fun TaskBoardScreen(
                 }
             }
 
-            // Task List or Empty State
-            Box(
+            // Task List or Empty State (Pull to refresh)
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.background),
@@ -550,6 +565,7 @@ private fun EmptyBoardState(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,

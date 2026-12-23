@@ -46,6 +46,7 @@ export interface StaffMemberView {
 export interface TaskRow {
   id: string;
   title: string;
+  description: string | null;
   due_date: string;
   status: TaskStatus;
   created_by: string;
@@ -146,7 +147,7 @@ export async function fetchWorkspaceData(token: string): Promise<ApiResult<Gemba
     client.from("user_roles").select("staff_id,role"),
     client
       .from("tasks")
-      .select("id,title,due_date,status,created_by,created_at")
+      .select("id,title,description,due_date,status,created_by,created_at")
       .order("created_at", { ascending: false })
       .limit(500),
     client.from("task_assignments").select("task_id,staff_id,assigned_by,active"),
@@ -240,12 +241,20 @@ export async function createTask(
   staffId: string,
   title: string,
   dueDate: string,
+  description?: string | null,
 ): Promise<ApiResult<string>> {
   const client = createAuthedClient(token);
   if (!client) return { ok: false, message: "Supabase is not configured." };
+  const cleanDescription = description?.trim() || null;
   const { data, error } = await client
     .from("tasks")
-    .insert({ title: title.trim(), due_date: dueDate, status: "open", created_by: staffId })
+    .insert({
+      title: title.trim(),
+      description: cleanDescription,
+      due_date: dueDate,
+      status: "open",
+      created_by: staffId,
+    })
     .select("id")
     .single();
   if (error || !data) return { ok: false, message: errMsg(error, "Could not create task.") };
@@ -307,6 +316,25 @@ export const modifyTask = (token: string, taskId: string, title: string, dueDate
     "modify_task",
     { p_task_id: taskId, p_title: title.trim(), p_due_date: dueDate },
     "Could not modify task.",
+  );
+
+export const editTaskHeader = (
+  token: string,
+  taskId: string,
+  title: string,
+  dueDate: string,
+  description: string,
+) =>
+  runRpc(
+    token,
+    "edit_task_header",
+    {
+      p_task_id: taskId,
+      p_title: title.trim(),
+      p_due_date: dueDate,
+      p_description: description.trim(),
+    },
+    "Could not update task.",
   );
 
 export const proposeStaff = (token: string, staffNumber: string, fullName: string) =>
