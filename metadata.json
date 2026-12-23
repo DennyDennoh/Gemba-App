@@ -1,0 +1,6 @@
+{
+  "name": "Gemba",
+  "description": "KenGen staff task board with two-stage Supervisor and Assistant Manager approval, offline action queue, RBAC access windows, and work history ZIP export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

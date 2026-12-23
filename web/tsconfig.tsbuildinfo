@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/lib/dateEat.ts","./src/lib/exportZip.ts","./src/lib/gembaService.ts","./src/lib/offlineQueue.ts","./src/lib/supabaseClient.ts"],"version":"5.9.3"}

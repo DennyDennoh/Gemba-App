@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Gemba</string>
+    <string name="brand_subtitle">KenGen Field Task Board</string>
+    <string name="error_unknown_staff_number">We can\u2019t find that staff number. Ask a supervisor.</string>
+    <string name="error_invalid_credentials">Staff number or PIN is incorrect.</string>
+    <string name="error_account_locked">Account locked after 5 wrong attempts. Ask a supervisor or assistant manager for a reset code.</string>
+    <string name="error_access_removed">Your access has been removed. Ask a supervisor if you need access restored.</string>
+    <string name="error_pending_staff">Your staff entry is pending supervisor approval and cannot be activated yet.</string>
+    <string name="empty_tasks_board">No tasks yet. Add the first one.</string>
+    <string name="empty_tasks_filtered">Nothing matches these filters.</string>
+    <string name="empty_export">No tasks match these filters.</string>
+    <string name="unavailable_task">This task is not available to you.</string>
+    <string name="waiting_to_send">Waiting to send</string>
+    <string name="offline_banner_title">Offline mode — actions queued locally</string>
+</resources>
